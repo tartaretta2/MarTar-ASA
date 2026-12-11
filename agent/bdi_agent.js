@@ -342,7 +342,8 @@ function optionsGeneration () {
 
     if ( carrying.size < MAX_CARRYING )
         for (const parcel of parcels.values())
-            if ( ! parcel.carriedBy )
+            // a parcel on the ground is always on a whole tile
+            if ( ! parcel.carriedBy && Number.isInteger( parcel.x ) && Number.isInteger( parcel.y ) )
                 options.push( [ 'go_pick_up', parcel.x, parcel.y, parcel.id ] );
 
     /**
@@ -892,14 +893,11 @@ class GoDeliver extends PlanBase {
 
         const dropped = await socket.emitPutdown();
 
-        // update parcels beliefset and carrying set
+        // delivered parcels disappear from the game, so forget them
         for (const p of dropped) {
-            const parcel = parcels.get(p.id);
-            if (parcel) {
-                parcel.carriedBy = undefined;
-                carrying.delete(parcel.id);
-            }
-        }   
+            parcels.delete(p.id);
+            carrying.delete(p.id);
+        }
         return true;
     }
 }
