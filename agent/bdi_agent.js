@@ -13,12 +13,22 @@ function distance( {x:x1, y:y1}, {x:x2, y:y2}) {
 // capacity is set by the server (GAME.player.capacity, -1 = unlimited); 5 is the server default
 let MAX_CARRYING = 5;
 
+let stepSeconds = 0.05;      // duration of a move
+let decayPerSecond = 1;      // points a parcel loses every second
+const DECAY_SECONDS = { 'frame': 0.05, '1s': 1, '2s': 2, '5s': 5, '10s': 10 };
+
 socket.onConfig( ( config ) => {
     const capacity = config?.GAME?.player?.capacity;
     if ( capacity === -1 ) MAX_CARRYING = Infinity;
     else if ( typeof capacity === 'number' ) MAX_CARRYING = capacity;
+
+    stepSeconds = ( config?.GAME?.player?.movement_duration ?? 50 ) / 1000;
+    decayPerSecond = 1 / ( DECAY_SECONDS[ config?.GAME?.parcels?.decaying_event ] ?? Infinity );
 } );
-const INTENTION_TIMEOUT_MS = 5000;
+
+// waiting for another agent to clear the way
+const WAIT_MS = 200;
+const MAX_WAITS = 10;
 
 /**
  * Belief revision
@@ -93,30 +103,72 @@ socket.onSensing( async ( sensing ) => {
 const occupied = new Set();
 const crates = new Set();
 
-function nearestDelivery ( position ) {
-    return deliveryTiles
-        .slice()
-        .sort( (a, b) => distance( position, a ) - distance( position, b ) )[0];
+// steps from each tile to the nearest delivery tile, following the arrows
+let stepsToDelivery = new Map();
+
+function deliveryDistance ( {x, y} ) {
+    return stepsToDelivery.get( key( Math.round(x), Math.round(y) ) ) ?? Infinity;
 }
 
-const DELIVERY_PRIORITY_MARGIN = 3;
-// if the nearest delivery tile is closer than the nearest free parcel
-//  by at least DELIVERY_PRIORITY_MARGIN, then deliver first
-function shouldDeliverBeforePickup () {
-    if ( carrying.size === 0 ) return false;
-
-    const delivery = nearestDelivery( me );
-    if ( ! delivery ) return false;
-
-    let nearestFreeParcelDistance = Number.MAX_VALUE;
-    for ( const parcel of parcels.values() ) {
-        if ( parcel.carriedBy ) continue;
-        nearestFreeParcelDistance = Math.min( nearestFreeParcelDistance, distance( me, parcel ) );
+// steps from a tile to every reachable tile
+function distancesFrom ( {x, y} ) {
+    const start = { x: Math.round(x), y: Math.round(y) };
+    const steps = new Map( [ [ key(start.x, start.y), 0 ] ] );
+    const queue = [ start ];
+    for ( let head = 0; head < queue.length; head++ ) {
+        const cur = queue[head];
+        const d = steps.get( key(cur.x, cur.y) );
+        for ( const m of moves ) {
+            const nx = cur.x + m.dx;
+            const ny = cur.y + m.dy;
+            if ( steps.has( key(nx, ny) ) || ! canEnter(cur.x, cur.y, nx, ny) ) continue;
+            steps.set( key(nx, ny), d + 1 );
+            queue.push( { x: nx, y: ny } );
+        }
     }
-
-    return nearestFreeParcelDistance < Number.MAX_VALUE &&
-        distance( me, delivery ) + DELIVERY_PRIORITY_MARGIN <= nearestFreeParcelDistance;
+    return steps;
 }
+
+// same search, done backwards from all the delivery tiles
+function computeStepsToDelivery () {
+    const steps = new Map();
+    const queue = deliveryTiles.slice();
+    for ( const t of queue ) steps.set( key(t.x, t.y), 0 );
+    for ( let head = 0; head < queue.length; head++ ) {
+        const cur = queue[head];
+        const d = steps.get( key(cur.x, cur.y) );
+        for ( const m of moves ) {
+            const px = cur.x - m.dx;
+            const py = cur.y - m.dy;
+            const type = tileTypes.get( key(px, py) );
+            if ( ! type || type == '0' || steps.has( key(px, py) ) ) continue;
+            if ( ! canEnter(px, py, cur.x, cur.y) ) continue;
+            steps.set( key(px, py), d + 1 );
+            queue.push( { x: px, y: py } );
+        }
+    }
+    return steps;
+}
+
+function stepsIn ( steps, {x, y} ) {
+    return steps.get( key( Math.round(x), Math.round(y) ) ) ?? Infinity;
+}
+
+// nearest delivery tile that can actually be reached
+function nearestDelivery ( position ) {
+    const steps = distancesFrom( position );
+    let nearest;
+    let best = Infinity;
+    for ( const t of deliveryTiles ) {
+        const d = stepsIn( steps, t );
+        if ( d < best ) {
+            best = d;
+            nearest = t;
+        }
+    }
+    return nearest;
+}
+
 
 
 socket.onSensing( async ( sensing ) => {
@@ -162,11 +214,12 @@ socket.onMap( (width, height, tiles) => {
             spawnerTiles.push( {x: tile.x, y: tile.y} );
         }
     }
+
+    stepsToDelivery = computeStepsToDelivery();
 } )
 
 function pickExploreTarget(){
-    const sx = Math.round(me.x);
-    const sy = Math.round(me.y);
+    const steps = distancesFrom( me );
     let candidates = [];
     if( spawnerTiles.length > 0 ){
         candidates = spawnerTiles;
@@ -174,9 +227,9 @@ function pickExploreTarget(){
 
     let reachable = [];
     for( const t of candidates ){
-        const path = bfs(sx, sy, t.x, t.y);
-        if (path != null){
-            reachable.push({x: t.x, y: t.y, len: path.length});
+        const len = stepsIn( steps, t );
+        if ( len < Infinity ){
+            reachable.push({x: t.x, y: t.y, len: len});
         }
     }
     
@@ -284,51 +337,30 @@ function optionsGeneration () {
      */
     const options = []
 
-    //const carrying = Array.from( parcels.values() )
-    //    .some( parcel => parcel.carriedBy == me.id );
-    if ( carrying.size > 0){
-        const freeParcels = Array.from( parcels.values() ).some( parcel => ! parcel.carriedBy );
-        if( ! freeParcels || carrying.size >= MAX_CARRYING ){
-            myAgent.push( [ 'go_deliver' ] );
-            return;
-        }
-        if ( shouldDeliverBeforePickup() ) {
-            myAgent.push( [ 'go_deliver' ] );
-            return;
-        }
+    if ( carrying.size > 0 )
         options.push( [ 'go_deliver' ] );
-    }
 
-    for (const parcel of parcels.values())
-        if ( ! parcel.carriedBy )
-            options.push( [ 'go_pick_up', parcel.x, parcel.y, parcel.id ] );
-            // myAgent.push( [ 'go_pick_up', parcel.x, parcel.y, parcel.id ] )
+    if ( carrying.size < MAX_CARRYING )
+        for (const parcel of parcels.values())
+            // a parcel on the ground is always on a whole tile
+            if ( ! parcel.carriedBy && Number.isInteger( parcel.x ) && Number.isInteger( parcel.y ) )
+                options.push( [ 'go_pick_up', parcel.x, parcel.y, parcel.id ] );
 
     /**
-     * Options filtering
+     * Options filtering: the best one is the one with the highest utility
      */
+    const steps = distancesFrom( me );
     let best_option;
-    let nearest = Number.MAX_VALUE;
+    let best = 0;
     for (const option of options) {
-        if ( option[0] == 'go_pick_up' ) {
-            let [go_pick_up,x,y,id] = option;
-            let current_d = distance( {x, y}, me )
-            if ( current_d < nearest ) {
-                best_option = option;
-                nearest = current_d;
-            }
+        const u = utility( option, steps );
+        if ( u > best ) {
+            best_option = option;
+            best = u;
         }
     }
 
-    /**
-     * Best option is selected
-     */
-    if ( best_option ){
-        myAgent.push( best_option )
-    }
-    else{
-        myAgent.push( ['explore'] )
-    }
+    myAgent.push( best_option ?? ['explore'] );
 }
 
 /**
@@ -390,26 +422,9 @@ class IntentionRevision {
                     console.log( 'Skipping intention because no more valid', intention.predicate )
                 }
                 else {
-                    let timedOut = false;
-                    let timeoutId;
-                    const timeout = new Promise( resolve => {
-                        timeoutId = setTimeout( () => {
-                            timedOut = true;
-                            intention.stop();
-                            resolve( false );
-                        }, INTENTION_TIMEOUT_MS );
+                    await intention.achieve().catch( error => {
+                        console.log( 'Failed intention', ...intention.predicate, 'with error:', error );
                     } );
-
-                    await Promise.race([
-                        intention.achieve().catch( error => {
-                            console.log( 'Failed intention', ...intention.predicate, 'with error:', error );
-                            return false;
-                        } ),
-                        timeout
-                    ]);
-                    clearTimeout( timeoutId );
-                    if ( timedOut )
-                        console.warn( 'Intention timed out and was stopped', intention.predicate );
                 }
 
                 // Remove from the queue
@@ -484,122 +499,33 @@ class IntentionRevisionReplace extends IntentionRevision {
 
 }
 
-/*function utility(predicate){ //predicate = ['go_pick_up', x, y, id]
-
-    if ( predicate[0] === 'go_deliver' ) {
-        return deliverUtility();
-    }
-
-    if(predicate[0] === 'go_pick_up'){
-        const parcel = parcels.get(predicate[3]);
-        if(!parcel || parcel.carriedBy){
-            return -Infinity;
-        }
-        return pickupUtility(parcel);
-    }
-
-    /*
-    let id = predicate[3]
-    let p = parcels.get(id)
-
-    if ( p==undefined || p.carriedBy ) {
-        return -Infinity;
-    }
-    else{
-        return p.reward - distance(me, p) - distance(p, nearestDelivery(p));
-    }
-    
-}
-
-function carriedReward() {
+// points expected from the parcels I carry if delivered after some seconds
+function carriedValue ( seconds ) {
     let total = 0;
-
-    for (const parcel of carrying.values()) {
-        total += parcel.reward;
-    }
-
+    for ( const parcel of carrying.values() )
+        total += Math.max( 0, parcel.reward - decayPerSecond * seconds );
     return total;
 }
 
-function deliverUtility() {
-    if (carrying.size === 0) {
-        return -Infinity;
-    }
+// utility = points per second, so that delivering and collecting more can be compared
+function utility ( predicate, steps = distancesFrom( me ) ) {
+    if ( predicate[0] === 'explore' ) return 0;
 
-    const delivery = nearestDelivery(me);
-
-    if (!delivery) {
-        return -Infinity;
-    }
-
-    //total reward of carried parcels minus the distance to the nearest delivery tile
-    //each parcel loses 1 reward point for each tile of distance to the delivery tile
-    return carriedReward() - (carrying.size * distance(me, delivery));
-}
-
-function pickupUtility(parcel) {
-    const delivery = nearestDelivery(parcel);
-
-    if (!delivery) {
-        return -Infinity;
-    }
-
-    const routeDistance =
-        distance(me, parcel) +
-        distance(parcel, delivery);
-
-    return parcel.reward - routeDistance;
-}
-
-
-function totalPossibleReward(){
-    let reward = 0;
-    //check all possible paths to collect all sensed parcels
-    //compare the total reward of each path and return the maximum one
-    //also compare with single pickup and delivery paths
-
-    //!!!EXPENSIVE OPERATION???
-
-
-    for (const p1 of parcels.values()) {
-        if (!p1.carriedBy) {
-            reward += p1.reward - distance(me, p1) - distance(p1, nearestDelivery(p1));
-        }
-        if(parcels.size > 1){
-            for(const p2 of parcels.values()){
-                if(p1.id !== p2.id && !p2.carriedBy){
-                    const routeDistance = distance(me, p1) + distance(p1, p2) + distance(p2, nearestDelivery(p2));
-                    const totalReward = p1.reward + p2.reward - routeDistance;
-                    if(totalReward > reward){
-                        reward = totalReward;
-                    }
-                }
-            }   
-        }
-    }
-
-
-
-    return reward;
-}*/
-
-function utility(predicate) {
     if ( predicate[0] === 'go_deliver' ) {
         if ( carrying.size === 0 ) return -Infinity;
-        const delivery = nearestDelivery( me );
-        if ( ! delivery ) return -Infinity;
-        let reward = 0;
-        for ( const parcel of carrying.values() )
-            reward += parcel.reward;
-        return reward - carrying.size * distance( me, delivery );
+        const seconds = ( deliveryDistance( me ) + 1 ) * stepSeconds;
+        if ( seconds == Infinity ) return -Infinity;
+        return carriedValue( seconds ) / seconds;
     }
 
     if ( predicate[0] === 'go_pick_up' ) {
         const parcel = parcels.get( predicate[3] );
         if ( ! parcel || parcel.carriedBy ) return -Infinity;
-        const delivery = nearestDelivery( parcel );
-        if ( ! delivery ) return -Infinity;
-        return parcel.reward - distance( me, parcel ) - distance( parcel, delivery );
+        const seconds = ( stepsIn( steps, parcel ) + deliveryDistance( parcel ) + 1 ) * stepSeconds;
+        if ( seconds == Infinity ) return -Infinity;
+        const value = Math.max( 0, parcel.reward - decayPerSecond * seconds );
+        if ( value == 0 ) return -Infinity;
+        return ( carriedValue( seconds ) + value ) / seconds;
     }
 
     return -Infinity;
@@ -615,9 +541,6 @@ class IntentionRevisionRevise extends IntentionRevision {
         
         let current = this.intention_queue[0];
 
-        if ( predicate[0] === 'go_pick_up' && shouldDeliverBeforePickup() )
-            return;
-
         // if the queue is empty, add the new one
         if(current == undefined){
             const intention = new IntentionDeliberation( this, predicate );
@@ -630,20 +553,11 @@ class IntentionRevisionRevise extends IntentionRevision {
             return;
         }
 
-        if ( predicate[0] === 'go_deliver' &&
-            current.predicate[0] === 'go_pick_up' &&
-            shouldDeliverBeforePickup() ) {
-            const intention = new IntentionDeliberation( this, predicate );
-            this.intention_queue.push( intention );
-            current.stop();
-            return;
-        }
-
         const newUtility = utility(predicate);
         const currentUtility = utility(current.predicate);
 
         // if current = -Infinity OR the new one is much better -> add the new one and stop the current
-        if(currentUtility == -Infinity || newUtility > currentUtility + 0.2 * Math.abs(currentUtility)){ //if it is better than 20%
+        if(currentUtility == -Infinity || newUtility > currentUtility * 1.2 ){ //if it is better than 20%
             const intention = new IntentionDeliberation( this, predicate );
             this.intention_queue.push( intention );
     
@@ -903,6 +817,21 @@ class Explore extends PlanBase {
 }
 
 
+// makes one step and updates my position, returns false if the step failed
+async function move ( direction ) {
+    try {
+        const result = await socket.emitMove( direction );
+        if ( ! result ) return false;
+        me.x = result.x;
+        me.y = result.y;
+        return true;
+    } catch ( error ) {
+        // no answer from the server: the move may still be in progress
+        await new Promise( res => setTimeout( res, WAIT_MS ) );
+        return false;
+    }
+}
+
 class GoToBFS extends PlanBase{
     static isApplicableTo(go_to, x, y){
         return go_to == 'go_to' 
@@ -922,20 +851,15 @@ class GoToBFS extends PlanBase{
 
             if ( path == null ) throw ['no path'];
 
-            for (const move of path ){
+            for (const direction of path ){
                 if ( this.stopped ) throw ['stopped'];
 
-                const result = await socket.emitMove(move);
-
-                if ( result ) {
-                    me.x = result.x;
-                    me.y = result.y;
-                } else {
+                if ( ! await move( direction ) ) {
                     replans++;
                     if ( replans > 3 ) throw ['stuck'];
                     break;
                 }
-            }   
+            }
         }
     }
 }
@@ -969,82 +893,50 @@ class GoDeliver extends PlanBase {
 
         const dropped = await socket.emitPutdown();
 
-        // update parcels beliefset and carrying set
+        // delivered parcels disappear from the game, so forget them
         for (const p of dropped) {
-            const parcel = parcels.get(p.id);
-            if (parcel) {
-                parcel.carriedBy = undefined;
-                carrying.delete(parcel.id);
-            }
-        }   
+            parcels.delete(p.id);
+            carrying.delete(p.id);
+        }
         return true;
     }
 }
 
 /**
+ * Used when the only way is through another agent: wait for it to move
  * @implements { Plan }
  * @extends { PlanBase }
  */
-class BlindMove extends PlanBase {
+class WaitAndGo extends PlanBase {
 
-    /**
-     * @type { function( string, ...any ) : boolean } 
-     */
     static isApplicableTo ( go_to, x, y ) {
         return go_to == 'go_to';
     }
 
-    /**
-     * @type { function( string, ...any ) : Promise<boolean> } 
-     */
     async execute ( go_to, x, y ) {
+        let waits = 0;
 
-        while ( me.x != x || me.y != y ) {
+        while ( Math.round(me.x) != x || Math.round(me.y) != y ) {
+            if ( this.stopped ) throw ['stopped'];
 
-            if ( this.stopped ) throw ['stopped']; // if stopped then quit
+            const sx = Math.round(me.x);
+            const sy = Math.round(me.y);
 
-            let moved_horizontally;
-            let moved_vertically;
-            
-            // this.log('me', me, 'xy', x, y);
+            // go around the other agents if possible, otherwise queue behind them
+            const path = bfs(sx, sy, x, y, true) ?? bfs(sx, sy, x, y);
+            if ( path == null ) throw ['no path'];
 
-            if ( x > me.x )
-                moved_horizontally = await socket.emitMove('right')
-                // status_x = await this.subIntention( 'go_to', {x: me.x+1, y: me.y} );
-            else if ( x < me.x )
-                moved_horizontally = await socket.emitMove('left')
-                // status_x = await this.subIntention( 'go_to', {x: me.x-1, y: me.y} );
+            const next = moves.find( m => m.name == path[0] );
+            const free = ! occupied.has( key(sx + next.dx, sy + next.dy) );
 
-            if (moved_horizontally) {
-                me.x = moved_horizontally.x;
-                me.y = moved_horizontally.y;
+            if ( free && await move( path[0] ) ) {
+                waits = 0;
+            } else {
+                if ( ++waits > MAX_WAITS ) throw ['still blocked'];
+                await new Promise( res => setTimeout( res, WAIT_MS ) );
             }
-
-            if ( this.stopped ) throw ['stopped']; // if stopped then quit
-
-            if ( y > me.y )
-                moved_vertically = await socket.emitMove('up')
-                // status_x = await this.subIntention( 'go_to', {x: me.x, y: me.y+1} );
-            else if ( y < me.y )
-                moved_vertically = await socket.emitMove('down')
-                // status_x = await this.subIntention( 'go_to', {x: me.x, y: me.y-1} );
-
-            if (moved_vertically) {
-                me.x = moved_vertically.x;
-                me.y = moved_vertically.y;
-            }
-            
-            if ( ! moved_horizontally && ! moved_vertically) {
-                this.log('stuck');
-                throw 'stuck';
-            } else if ( me.x == x && me.y == y ) {
-                // this.log('target reached');
-            }
-            
         }
-
         return true;
-
     }
 }
 
@@ -1053,4 +945,4 @@ planLibrary.push( GoPickUp )
 planLibrary.push( Explore )
 planLibrary.push( GoToBFS )
 planLibrary.push( GoDeliver )
-planLibrary.push( BlindMove )
+planLibrary.push( WaitAndGo )
