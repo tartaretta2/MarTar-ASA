@@ -1,0 +1,485 @@
+import "dotenv/config";
+import OpenAI from "openai";
+import { DjsConnect } from "@unitn-asa/deliveroo-js-sdk/client";
+import { createWorld, key, sleep, WAIT_MS } from "./shared/world.js";
+import { createPathfinding } from "./shared/pathfinding.js";
+
+/**
+ * LLM agent
+ *
+ * Missions arrive in the chat from "mission-master" as natural language.
+ * For each mission:
+ *   1. Planner:  decides if the mission is worth doing and writes a plan
+ *   2. Executor: ReAct loop (Thought / Action / Observation) that runs the plan with the tools
+ *   3. Replanner: if the executor fails, the planner is called again with what went wrong
+ * The memory (game state, mission history, tool catalogue) is rebuilt before every LLM call.
+ */
+
+// Configuration
+
+const LLM_BASE_URL = process.env.LITELLM_BASE_URL || "https://llm.bears.disi.unitn.it/v1";
+const LLM_API_KEY = process.env.LITELLM_API_KEY;
+const MODEL = process.env.LOCAL_MODEL || "llama-3.3-70b";
+
+const HOST = process.env.HOST;
+const TOKEN = process.env.LLM_TOKEN;
+
+if ( ! LLM_API_KEY ) {
+    console.error( "Error: missing LITELLM_API_KEY in .env" );
+    process.exit( 1 );
+}
+if ( ! HOST || ! TOKEN ) {
+    console.error( "Error: missing HOST or LLM_TOKEN in .env" );
+    process.exit( 1 );
+}
+
+const MISSION_MASTER_ID = "mission-master";
+const MAX_EXECUTOR_STEPS = 15;
+const MAX_REPLANS = 2;
+
+const client = new OpenAI( { baseURL: LLM_BASE_URL, apiKey: LLM_API_KEY } );
+const socket = DjsConnect( HOST, TOKEN );
+
+console.log( `LLM agent: model ${MODEL} at ${LLM_BASE_URL}, game at ${HOST}` );
+
+// Beliefs: me, map, other agents, crates, capacity and forbidden tiles are shared with the BDI agent (shared/world.js)
+
+const world = createWorld( socket );
+const { me, tileTypes, deliveryTiles, spawnTiles, forbidden } = world;
+const { bfs, distancesFrom } = createPathfinding( world );
+const myTile = world.myTile;
+
+/** @type { Map< string, {id:string, x:number, y:number, reward:number, carriedBy?:string} > } */
+const parcels = new Map();
+
+socket.onSensing( ( sensing ) => {
+    parcels.clear();
+    for ( const p of sensing.parcels ?? [] ) parcels.set( p.id, p );
+} );
+
+function carried () {
+    return [ ...parcels.values() ].filter( p => p.carriedBy == me.id );
+}
+
+// Tools
+
+// the agent that sent the mission being executed (answers go back to it)
+let currentSender = MISSION_MASTER_ID;
+
+function toInt ( value ) {
+    const n = Number( value );
+    return Number.isInteger( n ) ? n : null;
+}
+
+const TOOLS = {
+
+    // get_state: the LLM doesn't see the game, without this it would invent positions and coordinates.
+    get_state: {
+        description: "get_state {}: your position, score, carried parcels, capacity, map size, delivery tiles and the nearest free parcels",
+        run: async () => {
+            const steps = distancesFrom( me );
+            const withSteps = ( t ) => ( { ...t, steps: steps.get( key( t.x, t.y ) ) ?? "unreachable" } );
+            const freeParcels = [ ...parcels.values() ]
+                .filter( p => ! p.carriedBy )
+                .map( p => withSteps( { x: Math.round( p.x ), y: Math.round( p.y ), reward: p.reward } ) )
+                .sort( ( a, b ) => ( typeof a.steps == "number" ? a.steps : 1e9 ) - ( typeof b.steps == "number" ? b.steps : 1e9 ) )
+                .slice( 0, 5 );
+            return JSON.stringify( {
+                me: { name: me.name, ...myTile(), score: me.score },
+                carrying: carried().map( p => ( { id: p.id, reward: p.reward } ) ),
+                capacity: world.capacity === Infinity ? "unlimited" : world.capacity,
+                map: { width: world.width, height: world.height, x_range: [ 0, world.width - 1 ], y_range: [ 0, world.height - 1 ] },
+                delivery_tiles: deliveryTiles.map( withSteps ),
+                nearest_free_parcels: freeParcels,
+                forbidden_tiles: [ ...forbidden ],
+            } );
+        },
+    },
+
+    // calculate: to avoid the LLM errors with calculations
+    calculate: {
+        description: 'calculate {"expression": "4*2"}: evaluates an arithmetic expression (+ - * / % ** and parentheses)',
+        run: async ( { expression } ) => {
+            const expr = String( expression ?? "" ).replace( /\^/g, "**" );
+            if ( ! /^[\d\s+\-*/%().]+$/.test( expr ) ) return "Error: only numbers, + - * / % ** and parentheses are allowed";
+            try {
+                const value = Function( `"use strict"; return (${expr});` )();
+                return String( value );
+            } catch ( error ) {
+                return `Error: ${error.message}`;
+            }
+        },
+    },
+
+
+    // go_to: the LLM decides where to go, the code calculates how to get there
+    go_to: {
+        description: 'go_to {"x": 4, "y": 7}: walks to the tile (x, y) along the shortest path, avoiding walls, arrows and forbidden tiles',
+        run: async ( { x, y } ) => {
+            const target = { x: toInt( x ), y: toInt( y ) };
+            if ( target.x === null || target.y === null ) return "Error: x and y must be integers (use calculate first)";
+            if ( ! tileTypes.has( key( target.x, target.y ) ) ) return `Error: (${target.x},${target.y}) is outside the map`;
+            if ( tileTypes.get( key( target.x, target.y ) ) == "0" ) return `Error: (${target.x},${target.y}) is a wall`;
+            if ( forbidden.has( key( target.x, target.y ) ) ) return `Error: (${target.x},${target.y}) is a forbidden tile`;
+
+            for ( let attempt = 0; attempt < 6; attempt++ ) {
+                const start = myTile();
+                if ( start.x == target.x && start.y == target.y ) return `Arrived at (${target.x},${target.y})`;
+                const path = bfs( start, target, true ) ?? bfs( start, target, false );
+                if ( ! path ) return `Error: (${target.x},${target.y}) is not reachable from (${start.x},${start.y})`;
+                for ( const direction of path ) {
+                    if ( ! await world.move( direction ) ) {
+                        await sleep( WAIT_MS ); // blocked by another agent: wait and recompute the path
+                        break;
+                    }
+                }
+            }
+            const end = myTile();
+            if ( end.x == target.x && end.y == target.y ) return `Arrived at (${target.x},${target.y})`;
+            return `Error: blocked, stopped at (${end.x},${end.y})`;
+        },
+    },
+
+    // pickup: pickup parcels
+    pickup: {
+        description: "pickup {}: picks up the parcels on your current tile",
+        run: async () => {
+            const picked = await socket.emitPickup();
+            if ( ! picked?.length ) return `No parcel picked up at (${myTile().x},${myTile().y})`;
+            return `Picked up ${picked.length} parcel(s): ${JSON.stringify( picked.map( p => ( { id: p.id, reward: p.reward } ) ) )}`;
+        },
+    },
+
+    // putdown : thanks to this the LLM understands if the parcel was put down or delivered
+    putdown: {
+        description: "putdown {}: puts down all carried parcels on your current tile (on a delivery tile they are delivered)",
+        run: async () => {
+            const dropped = await socket.emitPutdown();
+            if ( ! dropped?.length ) return "Nothing put down (you carry no parcels)";
+            const here = myTile();
+            const isDelivery = deliveryTiles.some( t => t.x == here.x && t.y == here.y );
+            return `Put down ${dropped.length} parcel(s) at (${here.x},${here.y})${isDelivery ? ", a delivery tile" : ""}`;
+        },
+    },
+
+    // find_tile: for the missions that describe a tile with words
+    find_tile: {
+        description: 'find_tile {"which": "leftmost|rightmost|topmost|bottommost|nearest", "kind": "any|delivery|spawn"}: finds a tile by description; ties are broken by distance',
+        run: async ( { which = "nearest", kind = "any" } ) => {
+            let pool;
+            if ( kind == "delivery" ) pool = deliveryTiles;
+            else if ( kind == "spawn" ) pool = spawnTiles;
+            else pool = [ ...tileTypes.entries() ].filter( ( [ , t ] ) => t != "0" ).map( ( [ k ] ) => {
+                const [ x, y ] = k.split( "," ).map( Number );
+                return { x, y };
+            } );
+
+            const steps = distancesFrom( me );
+            const reachable = pool.filter( t => steps.has( key( t.x, t.y ) ) && ! forbidden.has( key( t.x, t.y ) ) );
+            if ( reachable.length == 0 ) return `Error: no reachable ${kind} tile`;
+
+            const score = {
+                leftmost: t => t.x,
+                rightmost: t => -t.x,
+                bottommost: t => t.y,
+                topmost: t => -t.y,
+                nearest: () => 0,
+            }[ which ];
+            if ( ! score ) return "Error: which must be leftmost, rightmost, topmost, bottommost or nearest";
+
+            const best = Math.min( ...reachable.map( score ) );
+            const candidates = reachable.filter( t => score( t ) == best );
+            candidates.sort( ( a, b ) => steps.get( key( a.x, a.y ) ) - steps.get( key( b.x, b.y ) ) );
+            const t = candidates[ 0 ];
+            return JSON.stringify( { x: t.x, y: t.y, steps: steps.get( key( t.x, t.y ) ), other_tiles_with_same_score: candidates.length - 1 } );
+        },
+    },
+
+    // avoid_tile: for missions like "do not step on (x,y)"
+    avoid_tile: {
+        description: 'avoid_tile {"x": 2, "y": 2}: never step on this tile again (use it for tiles that give a penalty)',
+        run: async ( { x, y } ) => {
+            const t = { x: toInt( x ), y: toInt( y ) };
+            if ( t.x === null || t.y === null ) return "Error: x and y must be integers";
+            forbidden.add( key( t.x, t.y ) );
+            return `Tile (${t.x},${t.y}) will be avoided`;
+        },
+    },
+
+    // reply: reply privately to the sender
+    reply: {
+        description: 'reply {"text": "rome"}: sends a private message to whoever sent the mission',
+        run: async ( { text } ) => {
+            if ( ! text ) return "Error: empty text";
+            await socket.emitSay( currentSender, String( text ) );
+            return `Sent to ${currentSender}: ${text}`;
+        },
+    },
+
+    // shout: for missions that require to shout the answer
+    shout: {
+        description: 'shout {"text": "rome"}: sends a message to everybody in the game',
+        run: async ( { text } ) => {
+            if ( ! text ) return "Error: empty text";
+            await socket.emitShout( String( text ) );
+            return `Shouted: ${text}`;
+        },
+    },
+
+};
+
+// groups the description for the prompt
+const TOOL_CATALOGUE = Object.values( TOOLS ).map( t => `- ${t.description}` ).join( "\n" );
+
+// Memory
+
+/** @type { {text:string, decision:string, outcome:string}[] } */
+const missionHistory = [];
+
+// awards announced by mission-master: they show which missions gave points and which took them away
+const awardLog = [];
+
+// reconstruct the memory before a call, so it is dinamically updated
+async function memorySnapshot () {
+    const history = missionHistory.slice( -8 )
+        .map( m => `- "${m.text}" -> ${m.decision}; ${m.outcome}` ).join( "\n" ) || "(none)";
+    const awards = awardLog.slice( -8 ).map( a => `- ${a}` ).join( "\n" ) || "(none)";
+    return [
+        `GAME STATE: ${await TOOLS.get_state.run( {} )}`,
+        `PREVIOUS MISSIONS:\n${history}`,
+        `RECENT AWARDS:\n${awards}`,
+    ].join( "\n\n" );
+}
+
+const GAME_RULES = `
+You control an agent in Deliveroo.js, a grid game where agents pick up parcels and deliver them on delivery tiles for points.
+Coordinates: x grows to the right, y grows upwards. (0,0) is the bottom-left corner.
+"top" means the highest y, "bottom" y = 0, "left" x = 0, "right" the highest x.
+Special missions arrive in natural language from the mission master. Some give points, some take points away.
+`.trim();
+
+// LLM calls
+
+// call with temperature = 0, for predictable answers
+async function callModel ( messages ) {
+    for ( let attempt = 1; attempt <= 3; attempt++ ) {
+        try {
+            const response = await client.chat.completions.create( { model: MODEL, messages, temperature: 0 } );
+            return response.choices?.[ 0 ]?.message?.content ?? "";
+        } catch ( error ) {
+            console.log( `[LLM error, attempt ${attempt}] ${error.message}` );
+            await sleep( 1000 * attempt );
+        }
+    }
+    return "";
+}
+
+// returns the first complete JSON object in the text (the model sometimes adds comments or more objects)
+function parseJson ( text ) {
+    for ( let start = text.indexOf( "{" ); start != -1; start = text.indexOf( "{", start + 1 ) ) {
+        let depth = 0;
+        let inString = false;
+        for ( let i = start; i < text.length; i++ ) {
+            const c = text[ i ];
+            if ( inString ) {
+                if ( c == "\\" ) i++;
+                else if ( c == '"' ) inString = false;
+            } else if ( c == '"' ) inString = true;
+            else if ( c == "{" ) depth++;
+            else if ( c == "}" && --depth == 0 ) {
+                try {
+                    return JSON.parse( text.slice( start, i + 1 ) );
+                } catch {
+                    break;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+// Planner / Replanner
+
+const PLANNER_PROMPT = `
+${GAME_RULES}
+
+You are the PLANNER. Given a mission, decide whether it is worth doing and write a short plan.
+
+Available tools:
+${TOOL_CATALOGUE}
+
+Decision rules:
+- If the mission states points (e.g. "+10pts", "-10pts", "lose 50 points"), use that number as expected_bonus.
+- Negative points, penalties, "forbidden", "do not step on" => the mission must NOT be performed.
+  If it names tiles to stay away from, the plan is only to call avoid_tile on each of them (worth_doing = true).
+- A question to answer is always worth doing (it costs nothing).
+- Positive bonus or no points stated => worth doing, unless the target is unreachable.
+- Never invent coordinates: arithmetic goes through calculate, tiles described in words go through find_tile.
+- Facts already in GAME STATE (map size, position, parcels) can be used directly, without tools.
+- To deliver or drop a parcel you must carry one: if you carry none, first go to a free parcel and pick it up.
+
+Answer ONLY with ONE JSON object, no other text:
+{"worth_doing": true, "expected_bonus": 10, "reason": "...", "plan": ["step 1", "step 2"]}
+`.trim();
+
+// plan works as a planner and a replanner. first time planner, second time (failure not null) replanner
+async function plan ( mission, failure = null ) {
+    const user = [
+        await memorySnapshot(),
+        `MISSION: ${mission}`,
+        failure ? `THE PREVIOUS PLAN FAILED:\n${failure}\nWrite a new plan that avoids the problem, or give up (worth_doing = false).` : "",
+    ].filter( Boolean ).join( "\n\n" );
+
+    const messages = [
+        { role: "system", content: PLANNER_PROMPT },
+        { role: "user", content: user },
+    ];
+    for ( let attempt = 0; attempt < 2; attempt++ ) {
+        const output = await callModel( messages );
+        const decision = parseJson( output );
+        if ( decision && Array.isArray( decision.plan ) ) return decision;
+        console.log( `[Planner] invalid output:\n${output}` );
+        messages.push( { role: "assistant", content: output } );
+        messages.push( { role: "user", content: "Answer again with ONE JSON object only, with the keys worth_doing, expected_bonus, reason, plan." } );
+    }
+    return { worth_doing: false, expected_bonus: null, reason: "planner output not valid", plan: [] };
+}
+
+// Executor (ReAct loop)
+
+const EXECUTOR_PROMPT = `
+${GAME_RULES}
+
+You are the EXECUTOR. Carry out the plan for the mission, one tool call at a time.
+
+Available tools (Action Input is always a JSON object, {} when there are no arguments):
+${TOOL_CATALOGUE}
+
+Output exactly ONE of these two formats:
+
+Thought: <brief reasoning>
+Action: <tool name>
+Action Input: <JSON object>
+
+Thought: <brief reasoning>
+Final Answer: DONE <short summary>   (or: FAILED <what went wrong>)
+
+Rules:
+- One Action per message, then wait for the Observation. Never write the Observation yourself.
+- Never compute arithmetic yourself: use calculate.
+- Never guess positions or tiles: use get_state or find_tile.
+- Answers to questions must be the bare answer only (e.g. "rome", "42"), lowercase, no sentence.
+  Use shout if the mission says to shout, otherwise reply.
+- If a tool returns an Error, try another way; if the mission cannot be completed, answer FAILED.
+`.trim();
+
+function parseStep ( text ) {
+    const action = text.match( /^Action:\s*([a-z_]+)/im )?.[ 1 ];
+    if ( action ) {
+        const inputText = text.match( /^Action Input:\s*([\s\S]*)$/im )?.[ 1 ] ?? "{}";
+        return { action, input: parseJson( inputText ) ?? {} };
+    }
+    const final = text.match( /^Final Answer:\s*([\s\S]*)$/im )?.[ 1 ];
+    if ( final ) return { final: final.trim() };
+    return null;
+}
+
+async function execute ( mission, decision ) {
+    const messages = [
+        { role: "system", content: EXECUTOR_PROMPT },
+        {
+            role: "user",
+            content: `${await memorySnapshot()}\n\nMISSION: ${mission}\n\nPLAN:\n${decision.plan.map( ( s, i ) => `${i + 1}. ${s}` ).join( "\n" )}`,
+        },
+    ];
+
+    for ( let i = 0; i < MAX_EXECUTOR_STEPS; i++ ) {
+        // the model sometimes writes a fake Observation: cut it
+        const output = ( await callModel( messages ) ).split( /^Observation:/im )[ 0 ].trim();
+        console.log( `[Executor ${i + 1}]\n${output}` );
+        messages.push( { role: "assistant", content: output } );
+
+        const parsed = parseStep( output );
+        if ( ! parsed ) {
+            messages.push( { role: "user", content: "Observation: Error: invalid format. Output one Action or one Final Answer." } );
+            continue;
+        }
+        if ( parsed.final ) {
+            return { ok: /^DONE/i.test( parsed.final ), summary: parsed.final };
+        }
+
+        const tool = TOOLS[ parsed.action ];
+        const observation = tool
+            ? await tool.run( parsed.input ).catch( error => `Error: ${error.message}` )
+            : `Error: unknown tool '${parsed.action}'. Tools: ${Object.keys( TOOLS ).join( ", " )}`;
+        console.log( `[Observation] ${observation}` );
+        messages.push( { role: "user", content: `Observation: ${observation}` } );
+    }
+    return { ok: false, summary: `FAILED: no result after ${MAX_EXECUTOR_STEPS} steps` };
+}
+
+// Mission handling
+
+// planner -> if it isn't worth it, ignore -> executor -> if it fails, replanner (max 2 times) -> register result in missionHistory
+async function handleMission ( mission ) {
+    console.log( `\n=== MISSION: ${mission} ===` );
+
+    let decision = await plan( mission );
+    for ( let replans = 0; ; replans++ ) {
+        console.log( `[Planner] ${JSON.stringify( decision )}` );
+
+        if ( ! decision.worth_doing ) {
+            missionHistory.push( { text: mission, decision: "ignored", outcome: decision.reason } );
+            return;
+        }
+
+        const result = await execute( mission, decision );
+        console.log( `[Result] ${result.summary}` );
+        if ( result.ok || replans >= MAX_REPLANS ) {
+            missionHistory.push( { text: mission, decision: "done", outcome: result.summary } );
+            return;
+        }
+
+        decision = await plan( mission, result.summary );
+    }
+}
+
+// missions are handled one at a time, in arrival order
+const queue = [];
+let busy = false;
+
+async function processQueue () {
+    if ( busy ) return;
+    busy = true;
+    while ( queue.length > 0 ) {
+        const { text, sender } = queue.shift();
+        currentSender = sender;
+        try {
+            await handleMission( text );
+        } catch ( error ) {
+            console.log( `[Error] ${error.stack ?? error}` );
+        }
+    }
+    busy = false;
+}
+
+socket.onMsg( ( id, name, msg ) => {
+    const text = typeof msg == "string" ? msg : JSON.stringify( msg );
+    if ( id != MISSION_MASTER_ID ) {
+        console.log( `[Chat] ${name}: ${text}` );
+        return;
+    }
+
+    if ( text.includes( "🏅" ) ) {
+        awardLog.push( text.replace( /^.*?\[Mission\]\s*/, "" ) );
+        console.log( `[Award] ${text}` );
+        return;
+    }
+
+    const mission = text.replace( /^.*?\[Mission\]\s*/, "" ).trim();
+    if ( ! mission ) return;
+    queue.push( { text: mission, sender: id } );
+    processQueue();
+} );
+
+socket.onConnect( () => console.log( "Connected, waiting for missions from mission-master..." ) );

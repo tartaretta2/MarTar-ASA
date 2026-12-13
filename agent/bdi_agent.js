@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import { DjsConnect, DjsClientSocket } from "@unitn-asa/deliveroo-js-sdk/client";
+import { createWorld, key, WAIT_MS } from './shared/world.js';
+import { createPathfinding, moves } from './shared/pathfinding.js';
 
 const socket = DjsConnect();
 
@@ -10,44 +12,30 @@ function distance( {x:x1, y:y1}, {x:x2, y:y2}) {
     return dx + dy;
 }
 
-// capacity is set by the server (GAME.player.capacity, -1 = unlimited); 5 is the server default
-let MAX_CARRYING = 5;
+/**
+ * Belief revision
+ */
+
+// me, map, other agents, crates and capacity are shared with the LLM agent (shared/world.js)
+const world = createWorld( socket );
+const { me, tileTypes, deliveryTiles, occupied, crates } = world;
+const spawnerTiles = world.spawnTiles;      //parcels spawner
+const walkableTiles = world.walkableTiles;
+const move = world.move;
+
+const { canEnter, bfs, distancesFrom, distancesTo } = createPathfinding( world );
 
 let stepSeconds = 0.05;      // duration of a move
 let decayPerSecond = 1;      // points a parcel loses every second
 const DECAY_SECONDS = { 'frame': 0.05, '1s': 1, '2s': 2, '5s': 5, '10s': 10 };
 
 socket.onConfig( ( config ) => {
-    const capacity = config?.GAME?.player?.capacity;
-    if ( capacity === -1 ) MAX_CARRYING = Infinity;
-    else if ( typeof capacity === 'number' ) MAX_CARRYING = capacity;
-
     stepSeconds = ( config?.GAME?.player?.movement_duration ?? 50 ) / 1000;
     decayPerSecond = 1 / ( DECAY_SECONDS[ config?.GAME?.parcels?.decaying_event ] ?? Infinity );
 } );
 
 // waiting for another agent to clear the way
-const WAIT_MS = 200;
 const MAX_WAITS = 10;
-
-/**
- * Belief revision
- */
-
-/**
- * @type { {id:string, name:string, x:number, y:number, score:number} }
- */
-const me = {id: '', name: '', x: -1, y: -1, score: 0};
-
-socket.onSensing( ( { self } ) => {
-    if ( ! self ) return;
-    const {id, name, x, y, score} = self;
-    me.id = id;
-    me.name = name;
-    if ( x != undefined ) me.x = x;
-    if ( y != undefined ) me.y = y;
-    me.score = score;
-} )
 
 /**
  * @type { Map< string, {id: string, carriedBy?: string, x:number, y:number, reward:number} > }
@@ -56,20 +44,6 @@ const parcels = new Map();
 
 const carrying = new Map();
 //let myAgent;
-
-/**
- * @type { {x:number, y:number}[] }
- */
-const deliveryTiles = [];
-
-socket.onMap( ( width, height, tiles ) => {
-    deliveryTiles.length = 0;
-    for ( const tile of tiles ) {
-        if (tile.type === '2' || tile.type === '9') {
-            deliveryTiles.push({ x: tile.x, y: tile.y });
-        }
-    }
-} )
 
 socket.onSensing( async ( sensing ) => {
     // add or update perceived parcels
@@ -100,54 +74,15 @@ socket.onSensing( async ( sensing ) => {
         myAgent?.cancelCurrent( 'go_deliver' );
 } )
 
-const occupied = new Set();
-const crates = new Set();
-
 // steps from each tile to the nearest delivery tile, following the arrows
 let stepsToDelivery = new Map();
 
+socket.onMap( () => {
+    stepsToDelivery = distancesTo( deliveryTiles );
+} )
+
 function deliveryDistance ( {x, y} ) {
     return stepsToDelivery.get( key( Math.round(x), Math.round(y) ) ) ?? Infinity;
-}
-
-// steps from a tile to every reachable tile
-function distancesFrom ( {x, y} ) {
-    const start = { x: Math.round(x), y: Math.round(y) };
-    const steps = new Map( [ [ key(start.x, start.y), 0 ] ] );
-    const queue = [ start ];
-    for ( let head = 0; head < queue.length; head++ ) {
-        const cur = queue[head];
-        const d = steps.get( key(cur.x, cur.y) );
-        for ( const m of moves ) {
-            const nx = cur.x + m.dx;
-            const ny = cur.y + m.dy;
-            if ( steps.has( key(nx, ny) ) || ! canEnter(cur.x, cur.y, nx, ny) ) continue;
-            steps.set( key(nx, ny), d + 1 );
-            queue.push( { x: nx, y: ny } );
-        }
-    }
-    return steps;
-}
-
-// same search, done backwards from all the delivery tiles
-function computeStepsToDelivery () {
-    const steps = new Map();
-    const queue = deliveryTiles.slice();
-    for ( const t of queue ) steps.set( key(t.x, t.y), 0 );
-    for ( let head = 0; head < queue.length; head++ ) {
-        const cur = queue[head];
-        const d = steps.get( key(cur.x, cur.y) );
-        for ( const m of moves ) {
-            const px = cur.x - m.dx;
-            const py = cur.y - m.dy;
-            const type = tileTypes.get( key(px, py) );
-            if ( ! type || type == '0' || steps.has( key(px, py) ) ) continue;
-            if ( ! canEnter(px, py, cur.x, cur.y) ) continue;
-            steps.set( key(px, py), d + 1 );
-            queue.push( { x: px, y: py } );
-        }
-    }
-    return steps;
 }
 
 function stepsIn ( steps, {x, y} ) {
@@ -168,55 +103,6 @@ function nearestDelivery ( position ) {
     }
     return nearest;
 }
-
-
-
-socket.onSensing( async ( sensing ) => {
-    occupied.clear();
-    crates.clear();
-    for( const a of sensing.agents ){
-        if ( a.id == me.id ) continue;
-        if ( a.x == undefined || a.y == undefined ) continue;
-        occupied.add( key(Math.floor(a.x), Math.floor(a.y)) );
-        occupied.add( key(Math.ceil(a.x), Math.ceil(a.y)) );
-    }
-    for( const c of sensing.crates ?? [] ){
-        if ( c.x == undefined || c.y == undefined ) continue;
-        crates.add( key(Math.round(c.x), Math.round(c.y)) );
-    }
-})
-
-// the map
-
-// key for the .set() function of Map
-function key(x,y){
-    return `${x},${y}`;
-}
-
-const spawnerTiles = [];    //parcels spawner
-const walkableTiles = [];   
-const tileTypes = new Map;
-
-socket.onMap( (width, height, tiles) => {
-    spawnerTiles.length = 0;
-    walkableTiles.length = 0; 
-    tileTypes.clear();
-
-    for( const tile of tiles ) {
-        tileTypes.set(key(tile.x, tile.y), tile.type);
-
-        if( tile.type == '0' ){
-            continue;
-        }
-        walkableTiles.push( {x: tile.x, y: tile.y});
-        
-        if ( tile.type == '1' ){
-            spawnerTiles.push( {x: tile.x, y: tile.y} );
-        }
-    }
-
-    stepsToDelivery = computeStepsToDelivery();
-} )
 
 function pickExploreTarget(){
     const steps = distancesFrom( me );
@@ -244,86 +130,6 @@ function pickExploreTarget(){
     return pool[index];
 } 
 
-
-// canEnter returns true if the agent can move from the tile "from" to the near "to" tile, otherwise false
-const arrowDirections = {
-        '↑' : { dx:  0, dy:  1 },
-        '→' : { dx:  1, dy:  0 },
-        '↓' : { dx:  0, dy: -1 },
-        '←' : { dx: -1, dy:  0 }
-};
-
-function canEnter(fromX, fromY, toX, toY, avoidAgents=false){
-    const type = tileTypes.get(key(toX, toY));
-
-    if( !type ) return false;
-    if ( type == '0' ) return false; // '0' = wall
-    if ( crates.has( key(toX, toY)) ) return false; // crate = obstacle
-
-    const dx = toX - fromX;
-    const dy = toY - fromY;
-
-    if (type in arrowDirections){
-        const v = arrowDirections[type];
-        if( dx == -v.dx && dy == -v.dy){
-            return false;
-        }
-    }
-
-    if(avoidAgents && occupied.has( key(toX, toY) )) return false;
-
-    return true
-
-}
-
-
-// bfs (breadth-first search) function returns the array of moves to go to the target
-// example: ['up', 'up', 'left'] or null if the target cannot be reached
-// bfs explores "in circles" from the starting point
-
-const moves = [
-    { name : 'up', dx : 0, dy : 1 },
-    { name: 'down',  dx:  0, dy: -1 },
-    { name: 'right', dx:  1, dy:  0 },
-    { name: 'left',  dx: -1, dy:  0 }
-]
-
-function bfs(startX, startY, targetX, targetY, avoidAgents=false){
-    if ( startX == targetX && startY == targetY ) return []; //if you are already in the target
-    
-    const queue = [ { x : startX, y : startY } ];
-    const visited = new Map();
-    visited.set( key(startX, startY), null );
-
-    while ( queue.length > 0 ){
-        const cur = queue.shift();
-
-        for( const m of moves ){
-            const nx = cur.x + m.dx;
-            const ny = cur.y + m.dy;
-
-            if (visited.has(key(nx, ny))) continue;
-            if ( !canEnter(cur.x, cur.y, nx, ny, avoidAgents) ) continue;
-
-
-            visited.set( key(nx, ny), { from: cur, move: m.name });
-
-            if(nx == targetX && ny == targetY ){
-                const path = [];
-                let pos = { x:targetX, y:targetY };
-                while(visited.get(key(pos.x, pos.y)) != null){
-                    const step = visited.get(key(pos.x, pos.y));
-                    path.unshift(step.move);
-                    pos = step.from;
-                }
-                return path;
-            }
-            queue.push({x: nx, y: ny});
-        }
-    }
-    return null;
-}
-
 /**
  * Options generation and filtering function
  */
@@ -340,7 +146,7 @@ function optionsGeneration () {
     if ( carrying.size > 0 )
         options.push( [ 'go_deliver' ] );
 
-    if ( carrying.size < MAX_CARRYING )
+    if ( carrying.size < world.capacity )
         for (const parcel of parcels.values())
             // a parcel on the ground is always on a whole tile
             if ( ! parcel.carriedBy && Number.isInteger( parcel.x ) && Number.isInteger( parcel.y ) )
@@ -817,21 +623,6 @@ class Explore extends PlanBase {
 }
 
 
-// makes one step and updates my position, returns false if the step failed
-async function move ( direction ) {
-    try {
-        const result = await socket.emitMove( direction );
-        if ( ! result ) return false;
-        me.x = result.x;
-        me.y = result.y;
-        return true;
-    } catch ( error ) {
-        // no answer from the server: the move may still be in progress
-        await new Promise( res => setTimeout( res, WAIT_MS ) );
-        return false;
-    }
-}
-
 class GoToBFS extends PlanBase{
     static isApplicableTo(go_to, x, y){
         return go_to == 'go_to' 
@@ -847,7 +638,7 @@ class GoToBFS extends PlanBase{
 
             if( sx == x && sy == y ) return true;
 
-            const path = bfs(sx, sy, x, y, true); 
+            const path = bfs( {x: sx, y: sy}, {x, y}, true ); 
 
             if ( path == null ) throw ['no path'];
 
@@ -923,7 +714,7 @@ class WaitAndGo extends PlanBase {
             const sy = Math.round(me.y);
 
             // go around the other agents if possible, otherwise queue behind them
-            const path = bfs(sx, sy, x, y, true) ?? bfs(sx, sy, x, y);
+            const path = bfs( {x: sx, y: sy}, {x, y}, true ) ?? bfs( {x: sx, y: sy}, {x, y} );
             if ( path == null ) throw ['no path'];
 
             const next = moves.find( m => m.name == path[0] );

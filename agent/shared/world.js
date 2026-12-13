@@ -1,0 +1,114 @@
+/**
+ * Beliefs about the world shared by the BDI agent and the LLM agent:
+ * the agent itself, the map, the other agents, the crates, the capacity and the forbidden tiles.
+ * Each agent calls createWorld( socket ) once, before registering its own listeners,
+ * so these beliefs are already updated when its own listeners run.
+ */
+
+export const WAIT_MS = 200;
+
+export function key ( x, y ) {
+    return `${x},${y}`;
+}
+
+export const sleep = ( ms ) => new Promise( res => setTimeout( res, ms ) );
+
+/**
+ * @param { import("@unitn-asa/deliveroo-js-sdk/client").DjsClientSocket } socket
+ */
+export function createWorld ( socket ) {
+
+    const world = {
+        /** @type { {id:string, name:string, x:number, y:number, score:number} } */
+        me: { id: '', name: '', x: -1, y: -1, score: 0 },
+
+        width: 0,
+        height: 0,
+
+        // set by the server (GAME.player.capacity, -1 = unlimited); 5 is the server default
+        capacity: 5,
+
+        /** @type { Map<string, string> } tile type by key(x,y), '0' = wall */
+        tileTypes: new Map(),
+        /** @type { {x:number, y:number}[] } */
+        deliveryTiles: [],
+        /** @type { {x:number, y:number}[] } parcels spawn here */
+        spawnTiles: [],
+        /** @type { {x:number, y:number}[] } */
+        walkableTiles: [],
+
+        // tiles occupied by other agents (both tiles while an agent is moving)
+        occupied: new Set(),
+        crates: new Set(),
+        // tiles never to step on (missions with a penalty)
+        forbidden: new Set(),
+
+        myTile () {
+            return { x: Math.round( world.me.x ), y: Math.round( world.me.y ) };
+        },
+
+        // makes one step and updates my position, returns false if the step failed
+        async move ( direction ) {
+            try {
+                const result = await socket.emitMove( direction );
+                if ( ! result ) return false;
+                world.me.x = result.x;
+                world.me.y = result.y;
+                return true;
+            } catch ( error ) {
+                // no answer from the server: the move may still be in progress
+                await sleep( WAIT_MS );
+                return false;
+            }
+        },
+    };
+
+    socket.onConfig( ( config ) => {
+        const capacity = config?.GAME?.player?.capacity;
+        if ( capacity === -1 ) world.capacity = Infinity;
+        else if ( typeof capacity === 'number' ) world.capacity = capacity;
+    } );
+
+    // the server sends the highest x and y, not the size: the size is computed from the tiles
+    socket.onMap( ( maxX, maxY, tiles ) => {
+        world.width = Math.max( -1, ...tiles.map( t => t.x ) ) + 1;
+        world.height = Math.max( -1, ...tiles.map( t => t.y ) ) + 1;
+        world.tileTypes.clear();
+        world.deliveryTiles.length = 0;
+        world.spawnTiles.length = 0;
+        world.walkableTiles.length = 0;
+
+        for ( const tile of tiles ) {
+            world.tileTypes.set( key( tile.x, tile.y ), tile.type );
+            if ( tile.type == '0' ) continue;
+            world.walkableTiles.push( { x: tile.x, y: tile.y } );
+            if ( tile.type == '1' ) world.spawnTiles.push( { x: tile.x, y: tile.y } );
+            if ( tile.type == '2' || tile.type == '9' ) world.deliveryTiles.push( { x: tile.x, y: tile.y } );
+        }
+    } );
+
+    socket.onSensing( ( { self, agents, crates } ) => {
+        if ( self ) {
+            world.me.id = self.id;
+            world.me.name = self.name;
+            if ( self.x != undefined ) world.me.x = self.x;
+            if ( self.y != undefined ) world.me.y = self.y;
+            world.me.score = self.score;
+        }
+
+        world.occupied.clear();
+        for ( const a of agents ?? [] ) {
+            if ( a.id == world.me.id || a.x == undefined || a.y == undefined ) continue;
+            world.occupied.add( key( Math.floor( a.x ), Math.floor( a.y ) ) );
+            world.occupied.add( key( Math.ceil( a.x ), Math.ceil( a.y ) ) );
+        }
+
+        world.crates.clear();
+        for ( const c of crates ?? [] ) {
+            if ( c.x == undefined || c.y == undefined ) continue;
+            world.crates.add( key( Math.round( c.x ), Math.round( c.y ) ) );
+        }
+    } );
+
+    return world;
+}
