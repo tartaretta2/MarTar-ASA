@@ -1,7 +1,7 @@
 import "dotenv/config";
 import OpenAI from "openai";
 import { DjsConnect } from "@unitn-asa/deliveroo-js-sdk/client";
-import { createWorld, key, sleep, WAIT_MS } from "./shared/world.js";
+import { createWorld, key, sleep, WAIT_MS, lightPhase } from "./shared/world.js";
 import { createPathfinding } from "./shared/pathfinding.js";
 
 /**
@@ -92,6 +92,7 @@ const TOOLS = {
                 delivery_tiles: deliveryTiles.map( withSteps ),
                 nearest_free_parcels: freeParcels,
                 forbidden_tiles: [ ...forbidden ],
+                traffic_light: world.light,
             } );
         },
     },
@@ -313,6 +314,8 @@ Decision rules:
 - Negative points, penalties, "forbidden", "do not step on" => the mission must NOT be performed.
   If it names tiles to stay away from, the plan is only to call avoid_tile on each of them (worth_doing = true).
 - A question to answer is always worth doing (it costs nothing).
+- Traffic light missions (green / yellow / red light) are handled automatically: the agent already stops on yellow and red.
+  For them the plan is empty and worth_doing = false (reason: "handled automatically").
 - Positive bonus or no points stated => worth doing, unless the target is unreachable.
 - Never invent coordinates: arithmetic goes through calculate, tiles described in words go through find_tile.
 - Facts already in GAME STATE (map size, position, parcels) can be used directly, without tools.
@@ -471,10 +474,14 @@ socket.onMsg( ( id, name, msg ) => {
     }
 
     if ( text.includes( "🏅" ) ) {
-        awardLog.push( text.replace( /^.*?\[Mission\]\s*/, "" ) );
         console.log( `[Award] ${text}` );
+        // red light penalties would fill the memory: the light is handled by world.move()
+        if ( ! /red light/i.test( text ) ) awardLog.push( text.replace( /^.*?\[Mission\]\s*/, "" ) );
         return;
     }
+
+    // light phases (green / yellow / red) are handled by shared/world.js, not by the LLM
+    if ( lightPhase( text ) ) return;
 
     const mission = text.replace( /^.*?\[Mission\]\s*/, "" ).trim();
     if ( ! mission ) return;

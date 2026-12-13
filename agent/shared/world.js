@@ -7,6 +7,23 @@
 
 export const WAIT_MS = 200;
 
+// longest wait for the green light: if the green message is lost, the agent does not stay still forever
+const MAX_LIGHT_WAIT_MS = 15000;
+
+/**
+ * Red light green light mission: mission-master announces every phase in the chat.
+ * Moving during red costs points, yellow warns that red is coming: we stop on both.
+ * @returns { 'green'|'yellow'|'red'|null } the new phase, or null if the message is not about the light
+ */
+export function lightPhase ( msg ) {
+    const text = String( msg );
+    if ( text.includes( '🏁' ) && /red light/i.test( text ) ) return 'green';  // the mission is over
+    if ( /^\s*🟢|GREEN LIGHT/.test( text ) ) return 'green';
+    if ( /^\s*🟡|YELLOW LIGHT/.test( text ) ) return 'yellow';
+    if ( /^\s*🔴|RED LIGHT/.test( text ) ) return 'red';
+    return null;
+}
+
 export function key ( x, y ) {
     return `${x},${y}`;
 }
@@ -43,12 +60,23 @@ export function createWorld ( socket ) {
         // tiles never to step on (missions with a penalty)
         forbidden: new Set(),
 
+        // traffic light announced by mission-master (green when there is no light mission)
+        light: 'green',
+
         myTile () {
             return { x: Math.round( world.me.x ), y: Math.round( world.me.y ) };
         },
 
+        // waits until the light is green again (at most MAX_LIGHT_WAIT_MS)
+        async waitForGreen () {
+            const start = Date.now();
+            while ( world.light != 'green' && Date.now() - start < MAX_LIGHT_WAIT_MS )
+                await sleep( 50 );
+        },
+
         // makes one step and updates my position, returns false if the step failed
         async move ( direction ) {
+            if ( world.light != 'green' ) await world.waitForGreen();
             try {
                 const result = await socket.emitMove( direction );
                 if ( ! result ) return false;
@@ -62,6 +90,14 @@ export function createWorld ( socket ) {
             }
         },
     };
+
+    socket.onMsg( ( id, name, msg ) => {
+        if ( id != 'mission-master' ) return;
+        const phase = lightPhase( msg );
+        if ( ! phase || phase == world.light ) return;
+        world.light = phase;
+        console.log( `[Light] ${phase}: ${phase == 'green' ? 'moving again' : 'stopped'}` );
+    } );
 
     socket.onConfig( ( config ) => {
         const capacity = config?.GAME?.player?.capacity;
