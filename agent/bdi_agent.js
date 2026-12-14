@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import { DjsConnect, DjsClientSocket } from "@unitn-asa/deliveroo-js-sdk/client";
-import { createWorld, key, WAIT_MS } from './shared/world.js';
+import { createWorld, idFromToken, key, WAIT_MS } from './shared/world.js';
 import { createPathfinding, moves } from './shared/pathfinding.js';
 
 const socket = DjsConnect();
@@ -12,13 +12,15 @@ function distance( {x:x1, y:y1}, {x:x2, y:y2}) {
     return dx + dy;
 }
 
+const LLM_ID = idFromToken( process.env.LLM_TOKEN );
+
 /**
  * Belief revision
  */
 
 // me, map, other agents, crates and capacity are shared with the LLM agent (shared/world.js)
 const world = createWorld( socket );
-const { me, tileTypes, deliveryTiles, occupied, crates } = world;
+const { me, tileTypes, deliveryTiles, occupied, crates, forbidden } = world;
 const spawnerTiles = world.spawnTiles;      //parcels spawner
 const walkableTiles = world.walkableTiles;
 const move = world.move;
@@ -80,6 +82,16 @@ let stepsToDelivery = new Map();
 socket.onMap( () => {
     stepsToDelivery = distancesTo( deliveryTiles );
 } )
+
+socket.onMsg( (id, name, msg) =>{
+    if ( id != LLM_ID) return;
+    if ( msg?.type == 'avoid'){
+        forbidden.add( key(msg.x, msg.y) );
+        stepsToDelivery = distancesTo( deliveryTiles );  
+        console.log( `[Avoid] (${msg.x},${msg.y}) from LLM agent` );
+    }
+    }   
+)
 
 function deliveryDistance ( {x, y} ) {
     return stepsToDelivery.get( key( Math.round(x), Math.round(y) ) ) ?? Infinity;
@@ -160,8 +172,9 @@ function optionsGeneration () {
 
     if ( carrying.size < world.capacity )
         for (const parcel of parcels.values())
-            // a parcel on the ground is always on a whole tile
-            if ( ! parcel.carriedBy && Number.isInteger( parcel.x ) && Number.isInteger( parcel.y ) )
+            // a parcel on the ground is always on a whole tile; skip it while another agent stands on it
+            if ( ! parcel.carriedBy && Number.isInteger( parcel.x ) && Number.isInteger( parcel.y )
+                && ! occupied.has( key( parcel.x, parcel.y ) ) )
                 options.push( [ 'go_pick_up', parcel.x, parcel.y, parcel.id ] );
 
     /**
@@ -656,6 +669,11 @@ class GoToBFS extends PlanBase{
 
             for (const direction of path ){
                 if ( this.stopped ) throw ['stopped'];
+
+                const m = moves.find( m => m.name == direction );
+                const nx = Math.round( me.x ) + m.dx;
+                const ny = Math.round( me.y ) + m.dy;
+                if ( forbidden.has( key( nx, ny ) ) ) break;
 
                 if ( ! await move( direction ) ) {
                     replans++;

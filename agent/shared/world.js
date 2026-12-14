@@ -148,3 +148,16 @@ export function createWorld ( socket ) {
 
     return world;
 }
+
+
+export function idFromToken(token){
+    if (token == null) return null;
+    try {
+        const part = token.split( '.' )[1];                         // 1. central part
+        const json = Buffer.from( part, 'base64url' ).toString();   // 2. base64url -> JSON text
+        const payload = JSON.parse( json );                         // 3. text -> object
+        return payload.id;
+    } catch {
+        return null;
+    }
+}

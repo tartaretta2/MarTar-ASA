@@ -1,7 +1,7 @@
 import "dotenv/config";
 import OpenAI from "openai";
 import { DjsConnect } from "@unitn-asa/deliveroo-js-sdk/client";
-import { createWorld, key, sleep, WAIT_MS, lightPhase } from "./shared/world.js";
+import { createWorld, key, sleep, WAIT_MS, lightPhase, idFromToken } from "./shared/world.js";
 import { createPathfinding } from "./shared/pathfinding.js";
 
 /**
@@ -23,6 +23,7 @@ const MODEL = process.env.LOCAL_MODEL || "llama-3.3-70b";
 
 const HOST = process.env.HOST;
 const TOKEN = process.env.LLM_TOKEN;
+const BDI_ID = idFromToken( process.env.TOKEN );
 
 if ( ! LLM_API_KEY ) {
     console.error( "Error: missing LITELLM_API_KEY in .env" );
@@ -203,6 +204,9 @@ const TOOLS = {
             const t = { x: toInt( x ), y: toInt( y ) };
             if ( t.x === null || t.y === null ) return "Error: x and y must be integers";
             forbidden.add( key( t.x, t.y ) );
+            if(BDI_ID){
+                await socket.emitSay( BDI_ID, {type: 'avoid', x: t.x, y: t.y});
+            }
             return `Tile (${t.x},${t.y}) will be avoided`;
         },
     },
