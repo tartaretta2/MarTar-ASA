@@ -89,19 +89,31 @@ function stepsIn ( steps, {x, y} ) {
     return steps.get( key( Math.round(x), Math.round(y) ) ) ?? Infinity;
 }
 
-// nearest delivery tile that can actually be reached
+// nearest delivery tile
 function nearestDelivery ( position ) {
     const steps = distancesFrom( position );
-    let nearest;
-    let best = Infinity;
+    let nearestFree = null;
+    let bestFree = Infinity;
+    let nearestAny = null;
+    let bestAny = Infinity;
+
     for ( const t of deliveryTiles ) {
         const d = stepsIn( steps, t );
-        if ( d < best ) {
-            best = d;
-            nearest = t;
+
+        if ( d == Infinity ) continue;
+        // the closest one
+        if ( d < bestAny ){
+            bestAny = d;
+            nearestAny = t;
+        }
+        // the closest free one
+        if ( !occupied.has(key(t.x, t.y)) && d < bestFree ){
+            bestFree = d;
+            nearestFree = t;
         }
     }
-    return nearest;
+    if ( nearestFree != null) return nearestFree;
+    else return nearestAny;
 }
 
 function pickExploreTarget(){
@@ -709,6 +721,8 @@ class WaitAndGo extends PlanBase {
 
         while ( Math.round(me.x) != x || Math.round(me.y) != y ) {
             if ( this.stopped ) throw ['stopped'];
+
+            if ( occupied.has( key(x, y) ) ) throw ['target occupied'];
 
             const sx = Math.round(me.x);
             const sy = Math.round(me.y);
