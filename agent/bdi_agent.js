@@ -31,10 +31,16 @@ let stepSeconds = 0.05;      // duration of a move
 let decayPerSecond = 1;      // points a parcel loses every second
 const DECAY_SECONDS = { 'frame': 0.05, '1s': 1, '2s': 2, '5s': 5, '10s': 10 };
 
+let observationDistance = 5;  // -1 = the agent sees the whole map
+
 socket.onConfig( ( config ) => {
     stepSeconds = ( config?.GAME?.player?.movement_duration ?? 50 ) / 1000;
     decayPerSecond = 1 / ( DECAY_SECONDS[ config?.GAME?.parcels?.decaying_event ] ?? Infinity );
+    observationDistance = config?.GAME?.player?.observation_distance ?? observationDistance;
 } );
+
+// a parcel out of sight is remembered for this long, then another agent has probably taken it
+const PARCEL_MEMORY_MS = 10000;
 
 // waiting for another agent to clear the way
 const MAX_WAITS = 10;
@@ -49,8 +55,9 @@ const carrying = new Map();
 
 socket.onSensing( async ( sensing ) => {
     // add or update perceived parcels
+    const now = Date.now();
     for (const p of sensing.parcels) {
-        parcels.set( p.id, p);
+        parcels.set( p.id, { ...p, seenAt: now } );
         
         // check parcels being carried by me
         if ( p.carriedBy == me.id ) 
@@ -59,12 +66,13 @@ socket.onSensing( async ( sensing ) => {
             carrying.delete( p.id );
     }
 
-    // forget parcels that are no longer perceived
+    // a parcel no longer perceived is forgotten only if it should be in sight, if it was carried
+    // (it moves), or if it has not been seen for a while; otherwise it is out of sight but still there
     const perceived_ids = new Set( sensing.parcels.map( p => p.id ) );
-    for ( const id of parcels.keys() ) {
-        if ( ! perceived_ids.has( id ) ) {
+    for ( const [ id, p ] of parcels ) {
+        if ( perceived_ids.has( id ) ) continue;
+        if ( p.carriedBy || inSight( p ) || now - p.seenAt > PARCEL_MEMORY_MS || estimatedReward( p ) <= 0 )
             parcels.delete( id );
-        }
     }
 
     for ( const id of carrying.keys() ) {
@@ -75,6 +83,18 @@ socket.onSensing( async ( sensing ) => {
     if ( carrying.size === 0 )
         myAgent?.cancelCurrent( 'go_deliver' );
 } )
+
+// true if the tile is surely in sight 
+function inSight ( { x, y } ) {
+    if ( observationDistance == -1 ) return true;
+    return Math.abs( Math.round( x ) - Math.round( me.x ) ) + Math.abs( Math.round( y ) - Math.round( me.y ) ) < observationDistance;
+}
+
+// reward of a parcel now, counting the decay since it was last seen
+function estimatedReward ( parcel ) {
+    const seconds = ( Date.now() - ( parcel.seenAt ?? Date.now() ) ) / 1000;
+    return parcel.reward - decayPerSecond * seconds;
+}
 
 // steps from each tile to the nearest delivery tile, following the arrows
 let stepsToDelivery = new Map();
@@ -354,7 +374,7 @@ function utility ( predicate, steps = distancesFrom( me ) ) {
         if ( ! parcel || parcel.carriedBy ) return -Infinity;
         const seconds = ( stepsIn( steps, parcel ) + deliveryDistance( parcel ) + 1 ) * stepSeconds;
         if ( seconds == Infinity ) return -Infinity;
-        const value = Math.max( 0, parcel.reward - decayPerSecond * seconds );
+        const value = Math.max( 0, estimatedReward( parcel ) - decayPerSecond * seconds );
         if ( value == 0 ) return -Infinity;
         return ( carriedValue( seconds ) + value ) / seconds;
     }
