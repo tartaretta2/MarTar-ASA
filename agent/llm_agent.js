@@ -100,6 +100,7 @@ const TOOLS = {
                 map: { width: world.width, height: world.height, x_range: [ 0, world.width - 1 ], y_range: [ 0, world.height - 1 ] },
                 delivery_tiles: world.allowedDeliveryTiles().map( withSteps ),
                 no_delivery_tiles: [ ...world.noDelivery ],
+                deliver_exactly: world.deliverBatch,
                 nearest_free_parcels: freeParcels,
                 forbidden_tiles: [ ...forbidden ],
                 traffic_light: world.light,
@@ -237,6 +238,20 @@ const TOOLS = {
         },
     },
 
+    // deliver_exactly: for missions like "deliver exactly 3 parcels at a time"; the BDI agent follows the rule
+    deliver_exactly: {
+        description: 'deliver_exactly {"n": 3}: from now on the BDI agent delivers exactly n parcels with each putdown; n = 0 removes the rule',
+        run: async ( { n } ) => {
+            const count = toInt( n );
+            if ( count === null || count < 0 ) return "Error: n must be a whole number, 0 or more";
+            world.deliverBatch = count > 0 ? count : null;
+            if ( BDI_ID ) await socket.emitSay( BDI_ID, { type: 'carry', n: count } );
+            if ( count == 0 ) return "Rule removed: deliveries with any number of parcels";
+            if ( count > world.capacity ) return `Warning: n = ${count} is more than the capacity (${world.capacity}), the rule cannot be followed`;
+            return `From now on the BDI agent delivers exactly ${count} parcel(s) at a time`;
+        },
+    },
+
     // reply: reply privately to the sender
     reply: {
         description: 'reply {"text": "rome"}: sends a private message to whoever sent the mission',
@@ -345,6 +360,9 @@ Decision rules:
   If it names tiles to stay away from, the plan is only ONE avoid_tile call with all of them (worth_doing = true).
   If it names tiles where you must not deliver ("never deliver in (x,y)"), the plan is only ONE avoid_delivery call
   with all of them (worth_doing = true): you can still walk over them, so do NOT use avoid_tile for these.
+- "Deliver exactly N parcels at a time" with a bonus => the plan is only ONE deliver_exactly call with n = N
+  (worth_doing = true; write the number as a digit, e.g. "one" => 1). If the mission makes deliveries worth LESS
+  (e.g. points multiplied by 0.3) it is not worth doing.
 - A question to answer is always worth doing (it costs nothing).
 - Traffic light missions (green / yellow / red light) are handled automatically: the agent already stops on yellow and red.
   For them the plan is empty and worth_doing = false (reason: "handled automatically").

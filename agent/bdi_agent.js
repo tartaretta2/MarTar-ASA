@@ -42,6 +42,9 @@ socket.onConfig( ( config ) => {
 // a parcel out of sight is remembered for this long, then another agent has probably taken it
 const PARCEL_MEMORY_MS = 10000;
 
+// pause between two putdowns of the same delivery, so that each group counts as a separate delivery
+const BATCH_PAUSE_MS = 200;
+
 // waiting for another agent to clear the way
 const MAX_WAITS = 10;
 
@@ -115,8 +118,24 @@ socket.onMsg( (id, name, msg) =>{
         stepsToDelivery = distancesTo( world.allowedDeliveryTiles() );
         console.log( `[No delivery] (${msg.x},${msg.y}) from LLM agent` );
     }
+    if ( msg?.type == 'carry'){
+        const n = Number( msg.n );
+        world.deliverBatch = Number.isInteger( n ) && n > 0 ? n : null;
+        console.log( `[Carry] deliver ${world.deliverBatch ?? 'any number of'} parcels at a time, from LLM agent` );
+    }
     }
 )
+
+// parcels to deliver with each putdown, or null if there is no rule or it cannot be followed (capacity too small)
+function batchSize () {
+    const n = world.deliverBatch;
+    return n != null && n <= world.capacity ? n : null;
+}
+
+// true if the parcels I carry are enough for a delivery
+function readyToDeliver () {
+    return carrying.size > 0 && carrying.size >= ( batchSize() ?? 1 );
+}
 
 function deliveryDistance ( {x, y} ) {
     return stepsToDelivery.get( key( Math.round(x), Math.round(y) ) ) ?? Infinity;
@@ -192,7 +211,7 @@ function optionsGeneration () {
      */
     const options = []
 
-    if ( carrying.size > 0 )
+    if ( readyToDeliver() )
         options.push( [ 'go_deliver' ] );
 
     if ( carrying.size < world.capacity )
@@ -274,7 +293,7 @@ class IntentionRevision {
                 if ( intention.predicate[0] == 'go_pick_up' && p && p.carriedBy ) {
                     console.log( 'Skipping intention because no more valid', intention.predicate )
                 }
-                else if (intention.predicate[0] == 'go_deliver' && carrying.size === 0) {
+                else if (intention.predicate[0] == 'go_deliver' && ! readyToDeliver()) {
                     console.log( 'Skipping intention because no more valid', intention.predicate )
                 }
                 else {
@@ -368,7 +387,7 @@ function utility ( predicate, steps = distancesFrom( me ) ) {
     if ( predicate[0] === 'explore' ) return 0;
 
     if ( predicate[0] === 'go_deliver' ) {
-        if ( carrying.size === 0 ) return -Infinity;
+        if ( ! readyToDeliver() ) return -Infinity;
         const seconds = ( deliveryDistance( me ) + 1 ) * stepSeconds;
         if ( seconds == Infinity ) return -Infinity;
         return carriedValue( seconds ) / seconds;
@@ -727,7 +746,7 @@ class GoDeliver extends PlanBase {
      * @type { function( string ) : Promise<boolean> }
      */
     async execute ( go_deliver ) {
-        if ( this.stopped || carrying.size === 0 )
+        if ( this.stopped || ! readyToDeliver() )
             throw [ 'no parcels to deliver' ];
 
         const delivery = nearestDelivery( me );
@@ -735,14 +754,27 @@ class GoDeliver extends PlanBase {
             throw [ 'no delivery tile available' ];
 
         await this.subIntention( [ 'go_to', delivery.x, delivery.y ] );
-        if ( this.stopped || carrying.size === 0 ) throw [ 'stopped' ];
+        if ( this.stopped || ! readyToDeliver() ) throw [ 'stopped' ];
 
-        const dropped = await socket.emitPutdown();
+        // with the rule "exactly N parcels at a time": one putdown for each group of N, the rest stays carried
+        const n = batchSize();
+        const groups = [];
+        if ( n == null ) groups.push( [] );                    // [] = put down everything
+        else {
+            const ids = [ ...carrying.keys() ];
+            for ( let i = 0; i + n <= ids.length; i += n ) groups.push( ids.slice( i, i + n ) );
+        }
 
-        // delivered parcels disappear from the game, so forget them
-        for (const p of dropped) {
-            parcels.delete(p.id);
-            carrying.delete(p.id);
+        for ( const [ i, group ] of groups.entries() ) {
+            // the mission counts the parcels that disappear together: wait a few frames between two groups
+            if ( i > 0 ) await new Promise( res => setTimeout( res, BATCH_PAUSE_MS ) );
+            const dropped = await socket.emitPutdown( group );
+
+            // delivered parcels disappear from the game, so forget them
+            for (const p of dropped) {
+                parcels.delete(p.id);
+                carrying.delete(p.id);
+            }
         }
         return true;
     }

@@ -62,6 +62,9 @@ export function createWorld ( socket ) {
         // delivery tiles where we must never deliver (missions with a penalty)
         noDelivery: new Set(),
 
+        // parcels to deliver with each putdown (missions "deliver exactly N parcels at a time"), null = no rule
+        deliverBatch: null,
+
         // delivery tiles where delivering is allowed
         allowedDeliveryTiles () {
             return world.deliveryTiles.filter( t => ! world.noDelivery.has( key( t.x, t.y ) ) );
