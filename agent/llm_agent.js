@@ -72,6 +72,14 @@ function toInt ( value ) {
     return Number.isInteger( n ) ? n : null;
 }
 
+// tiles from {"tiles": [{x, y}, ...]} or from a single {x, y}; null if a coordinate is not an integer
+function tilesFrom ( args ) {
+    const list = Array.isArray( args?.tiles ) ? args.tiles : [ args ];
+    const tiles = list.map( t => ( { x: toInt( t?.x ), y: toInt( t?.y ) } ) );
+    if ( tiles.length == 0 || tiles.some( t => t.x === null || t.y === null ) ) return null;
+    return tiles;
+}
+
 const TOOLS = {
 
     // get_state: the LLM doesn't see the game, without this it would invent positions and coordinates.
@@ -90,7 +98,8 @@ const TOOLS = {
                 carrying: carried().map( p => ( { id: p.id, reward: p.reward } ) ),
                 capacity: world.capacity === Infinity ? "unlimited" : world.capacity,
                 map: { width: world.width, height: world.height, x_range: [ 0, world.width - 1 ], y_range: [ 0, world.height - 1 ] },
-                delivery_tiles: deliveryTiles.map( withSteps ),
+                delivery_tiles: world.allowedDeliveryTiles().map( withSteps ),
+                no_delivery_tiles: [ ...world.noDelivery ],
                 nearest_free_parcels: freeParcels,
                 forbidden_tiles: [ ...forbidden ],
                 traffic_light: world.light,
@@ -156,6 +165,9 @@ const TOOLS = {
     putdown: {
         description: "putdown {}: puts down all carried parcels on your current tile (on a delivery tile they are delivered)",
         run: async () => {
+            const tile = myTile();
+            if ( world.noDelivery.has( key( tile.x, tile.y ) ) )
+                return `Error: (${tile.x},${tile.y}) is a tile where you must never deliver, move to another tile first`;
             const dropped = await socket.emitPutdown();
             if ( ! dropped?.length ) return "Nothing put down (you carry no parcels)";
             const here = myTile();
@@ -169,7 +181,7 @@ const TOOLS = {
         description: 'find_tile {"which": "leftmost|rightmost|topmost|bottommost|nearest", "kind": "any|delivery|spawn"}: finds a tile by description; ties are broken by distance',
         run: async ( { which = "nearest", kind = "any" } ) => {
             let pool;
-            if ( kind == "delivery" ) pool = deliveryTiles;
+            if ( kind == "delivery" ) pool = world.allowedDeliveryTiles();
             else if ( kind == "spawn" ) pool = spawnTiles;
             else pool = [ ...tileTypes.entries() ].filter( ( [ , t ] ) => t != "0" ).map( ( [ k ] ) => {
                 const [ x, y ] = k.split( "," ).map( Number );
@@ -197,17 +209,31 @@ const TOOLS = {
         },
     },
 
-    // avoid_tile: for missions like "do not step on (x,y)"
+    // avoid_tile: for missions like "do not step on (x,y)"; all the tiles in one call, so that the BDI agent knows them sooner
     avoid_tile: {
-        description: 'avoid_tile {"x": 2, "y": 2}: never step on this tile again (use it for tiles that give a penalty)',
-        run: async ( { x, y } ) => {
-            const t = { x: toInt( x ), y: toInt( y ) };
-            if ( t.x === null || t.y === null ) return "Error: x and y must be integers";
-            forbidden.add( key( t.x, t.y ) );
-            if(BDI_ID){
-                await socket.emitSay( BDI_ID, {type: 'avoid', x: t.x, y: t.y});
+        description: 'avoid_tile {"tiles": [{"x": 2, "y": 2}, {"x": 3, "y": 2}]}: never step on these tiles again (tiles that give a penalty); pass all of them in one call',
+        run: async ( args ) => {
+            const tiles = tilesFrom( args );
+            if ( ! tiles ) return 'Error: give {"tiles": [{"x": 2, "y": 2}, ...]} with integer coordinates';
+            for ( const t of tiles ) {
+                forbidden.add( key( t.x, t.y ) );
+                if ( BDI_ID ) await socket.emitSay( BDI_ID, { type: 'avoid', x: t.x, y: t.y } );
             }
-            return `Tile (${t.x},${t.y}) will be avoided`;
+            return `Tiles ${tiles.map( t => `(${t.x},${t.y})` ).join( " " )} will be avoided`;
+        },
+    },
+
+    // avoid_delivery: for missions like "never deliver in (x,y)"
+    avoid_delivery: {
+        description: 'avoid_delivery {"tiles": [{"x": 15, "y": 31}, {"x": 16, "y": 31}]}: never deliver on these tiles again (walking over them is fine); pass all of them in one call',
+        run: async ( args ) => {
+            const tiles = tilesFrom( args );
+            if ( ! tiles ) return 'Error: give {"tiles": [{"x": 15, "y": 31}, ...]} with integer coordinates';
+            for ( const t of tiles ) {
+                world.noDelivery.add( key( t.x, t.y ) );
+                if ( BDI_ID ) await socket.emitSay( BDI_ID, { type: 'no_deliver', x: t.x, y: t.y } );
+            }
+            return `No delivery on ${tiles.map( t => `(${t.x},${t.y})` ).join( " " )} from now on`;
         },
     },
 
@@ -316,7 +342,9 @@ ${TOOL_CATALOGUE}
 Decision rules:
 - If the mission states points (e.g. "+10pts", "-10pts", "lose 50 points"), use that number as expected_bonus.
 - Negative points, penalties, "forbidden", "do not step on" => the mission must NOT be performed.
-  If it names tiles to stay away from, the plan is only to call avoid_tile on each of them (worth_doing = true).
+  If it names tiles to stay away from, the plan is only ONE avoid_tile call with all of them (worth_doing = true).
+  If it names tiles where you must not deliver ("never deliver in (x,y)"), the plan is only ONE avoid_delivery call
+  with all of them (worth_doing = true): you can still walk over them, so do NOT use avoid_tile for these.
 - A question to answer is always worth doing (it costs nothing).
 - Traffic light missions (green / yellow / red light) are handled automatically: the agent already stops on yellow and red.
   For them the plan is empty and worth_doing = false (reason: "handled automatically").

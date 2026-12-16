@@ -20,7 +20,7 @@ const LLM_ID = idFromToken( process.env.LLM_TOKEN );
 
 // me, map, other agents, crates and capacity are shared with the LLM agent (shared/world.js)
 const world = createWorld( socket );
-const { me, tileTypes, deliveryTiles, occupied, crates, forbidden } = world;
+const { me, tileTypes, occupied, crates, forbidden } = world;
 const spawnerTiles = world.spawnTiles;      //parcels spawner
 const walkableTiles = world.walkableTiles;
 const move = world.move;
@@ -100,17 +100,22 @@ function estimatedReward ( parcel ) {
 let stepsToDelivery = new Map();
 
 socket.onMap( () => {
-    stepsToDelivery = distancesTo( deliveryTiles );
+    stepsToDelivery = distancesTo( world.allowedDeliveryTiles() );
 } )
 
 socket.onMsg( (id, name, msg) =>{
     if ( id != LLM_ID) return;
     if ( msg?.type == 'avoid'){
         forbidden.add( key(msg.x, msg.y) );
-        stepsToDelivery = distancesTo( deliveryTiles );  
+        stepsToDelivery = distancesTo( world.allowedDeliveryTiles() );
         console.log( `[Avoid] (${msg.x},${msg.y}) from LLM agent` );
     }
-    }   
+    if ( msg?.type == 'no_deliver'){
+        world.noDelivery.add( key(msg.x, msg.y) );
+        stepsToDelivery = distancesTo( world.allowedDeliveryTiles() );
+        console.log( `[No delivery] (${msg.x},${msg.y}) from LLM agent` );
+    }
+    }
 )
 
 function deliveryDistance ( {x, y} ) {
@@ -129,7 +134,7 @@ function nearestDelivery ( position ) {
     let nearestAny = null;
     let bestAny = Infinity;
 
-    for ( const t of deliveryTiles ) {
+    for ( const t of world.allowedDeliveryTiles() ) {
         const d = stepsIn( steps, t );
 
         if ( d == Infinity ) continue;

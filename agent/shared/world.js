@@ -59,6 +59,13 @@ export function createWorld ( socket ) {
         crates: new Set(),
         // tiles never to step on (missions with a penalty)
         forbidden: new Set(),
+        // delivery tiles where we must never deliver (missions with a penalty)
+        noDelivery: new Set(),
+
+        // delivery tiles where delivering is allowed
+        allowedDeliveryTiles () {
+            return world.deliveryTiles.filter( t => ! world.noDelivery.has( key( t.x, t.y ) ) );
+        },
 
         // traffic light announced by mission-master (green when there is no light mission)
         light: 'green',
