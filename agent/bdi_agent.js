@@ -2,8 +2,11 @@ import 'dotenv/config';
 import { DjsConnect, DjsClientSocket } from "@unitn-asa/deliveroo-js-sdk/client";
 import { createWorld, idFromToken, key, WAIT_MS } from './shared/world.js';
 import { createPathfinding, moves } from './shared/pathfinding.js';
+import { nearestDelivery as nearestAvailableDelivery, parcelActionUtility } from './shared/strategy.js';
 
-const socket = DjsConnect();
+const HOST = process.env.HOST;
+const BDI_TOKEN = process.env.BDI_TOKEN;
+const socket = DjsConnect( HOST, BDI_TOKEN );
 
 /** @type { function ({x:number, y:number}, {x:number, y:number}): number } */
 function distance( {x:x1, y:y1}, {x:x2, y:y2}) {
@@ -147,29 +150,7 @@ function stepsIn ( steps, {x, y} ) {
 
 // nearest delivery tile
 function nearestDelivery ( position ) {
-    const steps = distancesFrom( position );
-    let nearestFree = null;
-    let bestFree = Infinity;
-    let nearestAny = null;
-    let bestAny = Infinity;
-
-    for ( const t of world.allowedDeliveryTiles() ) {
-        const d = stepsIn( steps, t );
-
-        if ( d == Infinity ) continue;
-        // the closest one
-        if ( d < bestAny ){
-            bestAny = d;
-            nearestAny = t;
-        }
-        // the closest free one
-        if ( !occupied.has(key(t.x, t.y)) && d < bestFree ){
-            bestFree = d;
-            nearestFree = t;
-        }
-    }
-    if ( nearestFree != null) return nearestFree;
-    else return nearestAny;
+    return nearestAvailableDelivery( world, position, distancesFrom );
 }
 
 function pickExploreTarget(){
@@ -374,13 +355,13 @@ class IntentionRevisionReplace extends IntentionRevision {
 
 }
 
-// points expected from the parcels I carry if delivered after some seconds
+/* points expected from the parcels I carry if delivered after some seconds
 function carriedValue ( seconds ) {
     let total = 0;
     for ( const parcel of carrying.values() )
         total += Math.max( 0, parcel.reward - decayPerSecond * seconds );
     return total;
-}
+}*/
 
 // utility = points per second, so that delivering and collecting more can be compared
 function utility ( predicate, steps = distancesFrom( me ) ) {
@@ -388,19 +369,30 @@ function utility ( predicate, steps = distancesFrom( me ) ) {
 
     if ( predicate[0] === 'go_deliver' ) {
         if ( ! readyToDeliver() ) return -Infinity;
-        const seconds = ( deliveryDistance( me ) + 1 ) * stepSeconds;
+        /*const seconds = ( deliveryDistance( me ) + 1 ) * stepSeconds;
         if ( seconds == Infinity ) return -Infinity;
-        return carriedValue( seconds ) / seconds;
+        return carriedValue( seconds ) / seconds;*/
+        return parcelActionUtility( {
+            action: predicate[0],
+            carrying: carrying.values(),
+            deliveryDistance: deliveryDistance( me ),
+            stepSeconds,
+            decayPerSecond,
+        } );
     }
 
     if ( predicate[0] === 'go_pick_up' ) {
         const parcel = parcels.get( predicate[3] );
         if ( ! parcel || parcel.carriedBy ) return -Infinity;
-        const seconds = ( stepsIn( steps, parcel ) + deliveryDistance( parcel ) + 1 ) * stepSeconds;
-        if ( seconds == Infinity ) return -Infinity;
-        const value = Math.max( 0, estimatedReward( parcel ) - decayPerSecond * seconds );
-        if ( value == 0 ) return -Infinity;
-        return ( carriedValue( seconds ) + value ) / seconds;
+        return parcelActionUtility( {
+            action: predicate[0],
+            carrying: carrying.values(),
+            deliveryDistance: deliveryDistance( parcel ),
+            stepsToParcel: stepsIn( steps, parcel ),
+            parcelReward: estimatedReward( parcel ),
+            stepSeconds,
+            decayPerSecond,
+        } );
     }
 
     return -Infinity;

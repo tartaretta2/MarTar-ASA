@@ -7,7 +7,7 @@
   "module": "index.js",
   "scripts": {
     "start": "node agent/bdi_agent.js",
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --test",
     "llm": "node agent/llm_agent.js"
   },
   "author": "Agnese Marchesini & Leonardo Tartini",

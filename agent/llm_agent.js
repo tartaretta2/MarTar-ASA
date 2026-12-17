@@ -3,6 +3,11 @@ import OpenAI from "openai";
 import { DjsConnect } from "@unitn-asa/deliveroo-js-sdk/client";
 import { createWorld, key, sleep, WAIT_MS, lightPhase, idFromToken } from "./shared/world.js";
 import { createPathfinding } from "./shared/pathfinding.js";
+import {
+    chooseBestStandardAction,
+    nearestDelivery as nearestAvailableDelivery,
+    parcelActionUtility,
+} from "./shared/strategy.js";
 
 /**
  * LLM agent
@@ -23,7 +28,7 @@ const MODEL = process.env.LOCAL_MODEL || "llama-3.3-70b";
 
 const HOST = process.env.HOST;
 const TOKEN = process.env.LLM_TOKEN;
-const BDI_ID = idFromToken( process.env.TOKEN );
+const BDI_ID = idFromToken( process.env.BDI_TOKEN );
 
 if ( ! LLM_API_KEY ) {
     console.error( "Error: missing LITELLM_API_KEY in .env" );
@@ -47,19 +52,148 @@ console.log( `LLM agent: model ${MODEL} at ${LLM_BASE_URL}, game at ${HOST}` );
 
 const world = createWorld( socket );
 const { me, tileTypes, deliveryTiles, spawnTiles, forbidden } = world;
-const { bfs, distancesFrom } = createPathfinding( world );
+const { bfs, distancesFrom, distancesTo } = createPathfinding( world );
 const myTile = world.myTile;
 
-/** @type { Map< string, {id:string, x:number, y:number, reward:number, carriedBy?:string} > } */
+let stepSeconds = 0.05;
+let decayPerSecond = 1;
+const DECAY_SECONDS = { 'frame': 0.05, '1s': 1, '2s': 2, '5s': 5, '10s': 10 };
+let stepsToDelivery = new Map();
+
+socket.onConfig( ( config ) => {
+    stepSeconds = ( config?.GAME?.player?.movement_duration ?? 50 ) / 1000;
+    decayPerSecond = 1 / ( DECAY_SECONDS[ config?.GAME?.parcels?.decaying_event ] ?? Infinity );
+} );
+
+function refreshDeliverySteps () {
+    stepsToDelivery = distancesTo( world.allowedDeliveryTiles() );
+}
+
+socket.onMap( refreshDeliverySteps );
+
+/** @type { Map< string, {id:string, x:number, y:number, reward:number, carriedBy?:string, seenAt:number} > } */
 const parcels = new Map();
 
 socket.onSensing( ( sensing ) => {
     parcels.clear();
-    for ( const p of sensing.parcels ?? [] ) parcels.set( p.id, p );
+    const now = Date.now();
+    for ( const p of sensing.parcels ?? [] ) parcels.set( p.id, { ...p, seenAt: now } );
 } );
 
 function carried () {
     return [ ...parcels.values() ].filter( p => p.carriedBy == me.id );
+}
+
+function estimatedReward ( parcel ) {
+    const seconds = ( Date.now() - parcel.seenAt ) / 1000;
+    return parcel.reward - decayPerSecond * seconds;
+}
+
+function batchSize () {
+    const n = world.deliverBatch;
+    return n != null && n <= world.capacity ? n : null;
+}
+
+function readyToDeliver ( count = carried().length ) {
+    return count > 0 && count >= ( batchSize() ?? 1 );
+}
+
+function deliveryDistance ( position ) {
+    return stepsToDelivery.get( key( Math.round( position.x ), Math.round( position.y ) ) ) ?? Infinity;
+}
+
+function explorationTarget () {
+    const steps = distancesFrom( me );
+    const current = myTile();
+    const pool = ( spawnTiles.length > 0 ? spawnTiles : world.walkableTiles )
+        .map( tile => ( { ...tile, steps: steps.get( key( tile.x, tile.y ) ) ?? Infinity } ) )
+        .filter( tile => Number.isFinite( tile.steps )
+            && ( tile.x != current.x || tile.y != current.y )
+            && ! world.occupied.has( key( tile.x, tile.y ) ) );
+    const far = pool.filter( tile => tile.steps > 3 );
+    const candidates = far.length > 0 ? far : pool;
+    if ( candidates.length == 0 ) return null;
+    return candidates[ Math.floor( Math.random() * candidates.length ) ];
+}
+
+function bestStandardAction () {
+    const carrying = carried();
+    const steps = distancesFrom( me );
+    const options = [];
+
+    if ( readyToDeliver( carrying.length ) ) {
+        const target = nearestAvailableDelivery( world, me, distancesFrom );
+        if ( target ) {
+            const utility = parcelActionUtility( {
+                action: 'go_deliver',
+                carrying,
+                deliveryDistance: deliveryDistance( me ),
+                stepSeconds,
+                decayPerSecond,
+            } );
+            if ( Number.isFinite( utility ) && utility > 0 )
+                options.push( { action: 'deliver', target, utility } );
+        }
+    }
+
+    if ( carrying.length < world.capacity ) {
+        for ( const parcel of parcels.values() ) {
+            if ( parcel.carriedBy || ! Number.isInteger( parcel.x ) || ! Number.isInteger( parcel.y ) )
+                continue;
+            if ( world.occupied.has( key( parcel.x, parcel.y ) ) ) continue;
+
+            const parcelSteps = steps.get( key( parcel.x, parcel.y ) ) ?? Infinity;
+            const utility = parcelActionUtility( {
+                action: 'go_pick_up',
+                carrying,
+                deliveryDistance: deliveryDistance( parcel ),
+                stepsToParcel: parcelSteps,
+                parcelReward: estimatedReward( parcel ),
+                stepSeconds,
+                decayPerSecond,
+            } );
+            if ( Number.isFinite( utility ) && utility > 0 )
+                options.push( { action: 'pickup', target: { x: parcel.x, y: parcel.y }, parcelId: parcel.id, utility } );
+        }
+    }
+
+    const best = chooseBestStandardAction( options );
+    if ( best )
+        return {
+            ...best,
+            alternatives: options
+                .filter( option => Number.isFinite( option.utility ) && option.utility > 0 )
+                .sort( ( a, b ) => b.utility - a.utility )
+                .slice( 0, 5 ),
+        };
+
+    const target = explorationTarget();
+    return target ? { action: 'explore', target: { x: target.x, y: target.y } } : { action: 'wait' };
+}
+
+async function goToTarget ( target, { shouldInterrupt = () => false, avoidAgentsOnly = false } = {} ) {
+    for ( let attempt = 0; attempt < 6; attempt++ ) {
+        if ( shouldInterrupt() ) return 'interrupted';
+
+        const start = myTile();
+        if ( start.x == target.x && start.y == target.y ) return 'arrived';
+
+        const path = bfs( start, target, true ) ?? ( avoidAgentsOnly ? null : bfs( start, target, false ) );
+        if ( ! path ) return 'unreachable';
+
+        for ( const direction of path ) {
+            if ( shouldInterrupt() ) return 'interrupted';
+            if ( ! await world.move( direction, shouldInterrupt ) ) {
+                if ( shouldInterrupt() ) return 'interrupted';
+                if ( world.light != 'green' ) return 'blocked';
+                await sleep( WAIT_MS );
+                break;
+            }
+        }
+    }
+
+    const end = myTile();
+    return end.x == target.x && end.y == target.y ? 'arrived' : 'blocked';
 }
 
 // Tools
@@ -108,6 +242,11 @@ const TOOLS = {
         },
     },
 
+    best_standard_action: {
+        description: "best_standard_action {}: returns the best pickup or delivery by the BDI points-per-second utility, with target coordinates",
+        run: async () => JSON.stringify( bestStandardAction() ),
+    },
+
     // calculate: to avoid the LLM errors with calculations
     calculate: {
         description: 'calculate {"expression": "4*2"}: evaluates an arithmetic expression (+ - * / % ** and parentheses)',
@@ -134,20 +273,10 @@ const TOOLS = {
             if ( tileTypes.get( key( target.x, target.y ) ) == "0" ) return `Error: (${target.x},${target.y}) is a wall`;
             if ( forbidden.has( key( target.x, target.y ) ) ) return `Error: (${target.x},${target.y}) is a forbidden tile`;
 
-            for ( let attempt = 0; attempt < 6; attempt++ ) {
-                const start = myTile();
-                if ( start.x == target.x && start.y == target.y ) return `Arrived at (${target.x},${target.y})`;
-                const path = bfs( start, target, true ) ?? bfs( start, target, false );
-                if ( ! path ) return `Error: (${target.x},${target.y}) is not reachable from (${start.x},${start.y})`;
-                for ( const direction of path ) {
-                    if ( ! await world.move( direction ) ) {
-                        await sleep( WAIT_MS ); // blocked by another agent: wait and recompute the path
-                        break;
-                    }
-                }
-            }
+            const result = await goToTarget( target );
+            if ( result == 'arrived' ) return `Arrived at (${target.x},${target.y})`;
+            if ( result == 'unreachable' ) return `Error: (${target.x},${target.y}) is not reachable from (${myTile().x},${myTile().y})`;
             const end = myTile();
-            if ( end.x == target.x && end.y == target.y ) return `Arrived at (${target.x},${target.y})`;
             return `Error: blocked, stopped at (${end.x},${end.y})`;
         },
     },
@@ -220,6 +349,7 @@ const TOOLS = {
                 forbidden.add( key( t.x, t.y ) );
                 if ( BDI_ID ) await socket.emitSay( BDI_ID, { type: 'avoid', x: t.x, y: t.y } );
             }
+            refreshDeliverySteps();
             return `Tiles ${tiles.map( t => `(${t.x},${t.y})` ).join( " " )} will be avoided`;
         },
     },
@@ -234,6 +364,7 @@ const TOOLS = {
                 world.noDelivery.add( key( t.x, t.y ) );
                 if ( BDI_ID ) await socket.emitSay( BDI_ID, { type: 'no_deliver', x: t.x, y: t.y } );
             }
+            refreshDeliverySteps();
             return `No delivery on ${tiles.map( t => `(${t.x},${t.y})` ).join( " " )} from now on`;
         },
     },
@@ -370,6 +501,7 @@ Decision rules:
 - Never invent coordinates: arithmetic goes through calculate, tiles described in words go through find_tile.
 - Facts already in GAME STATE (map size, position, parcels) can be used directly, without tools.
 - To deliver or drop a parcel you must carry one: if you carry none, first go to a free parcel and pick it up.
+- Even if you receive a mission that is the same as a previous one, you must plan it again (the game state may have changed and you may receive new points).
 
 Answer ONLY with ONE JSON object, no other text:
 {"worth_doing": true, "expected_bonus": 10, "reason": "...", "plan": ["step 1", "step 2"]}
@@ -421,6 +553,7 @@ Rules:
 - One Action per message, then wait for the Observation. Never write the Observation yourself.
 - Never compute arithmetic yourself: use calculate.
 - Never guess positions or tiles: use get_state or find_tile.
+- For standard parcel collection/delivery, use best_standard_action instead of choosing targets by guesswork.
 - Answers to questions must be the bare answer only (e.g. "rome", "42"), lowercase, no sentence.
   Use shout if the mission says to shout, otherwise reply.
 - If a tool returns an Error, try another way; if the mission cannot be completed, answer FAILED.
@@ -497,32 +630,115 @@ async function handleMission ( mission ) {
     }
 }
 
-// missions are handled one at a time, in arrival order
+// Special missions take priority over the deterministic standard parcel loop.
 const queue = [];
 let busy = false;
+let standardActionInProgress = false;
+let standardLoopStarted = false;
 
 async function processQueue () {
-    if ( busy ) return;
+    if ( busy || standardActionInProgress ) return;
     busy = true;
-    while ( queue.length > 0 ) {
-        const { text, sender } = queue.shift();
-        currentSender = sender;
-        try {
-            await handleMission( text );
-        } catch ( error ) {
-            console.log( `[Error] ${error.stack ?? error}` );
+    try {
+        while ( queue.length > 0 ) {
+            const { text, sender } = queue.shift();
+            currentSender = sender;
+            try {
+                await handleMission( text );
+            } catch ( error ) {
+                console.log( `[Error] ${error.stack ?? error}` );
+            }
         }
+    } finally {
+        busy = false;
     }
-    busy = false;
+}
+
+async function deliverStandardParcels () {
+    const carriedParcels = carried();
+    const n = batchSize();
+    const groups = [];
+    if ( n == null ) groups.push( [] );
+    else {
+        const ids = carriedParcels.map( p => p.id );
+        for ( let i = 0; i + n <= ids.length; i += n )
+            groups.push( ids.slice( i, i + n ) );
+    }
+
+    for ( const [ index, group ] of groups.entries() ) {
+        if ( queue.length > 0 || busy ) break;
+        if ( index > 0 ) await sleep( 200 );
+        if ( queue.length > 0 || busy ) break;
+        const dropped = await socket.emitPutdown( group );
+        if ( ! dropped?.length ) {
+            console.log( "[Standard] putdown returned no parcels" );
+            break;
+        }
+        for ( const parcel of dropped ) parcels.delete( parcel.id );
+        console.log( `[Standard] delivered ${dropped.length} parcel(s)` );
+    }
+}
+
+async function performStandardAction () {
+    if ( world.light != 'green' ) return;
+
+    const decision = bestStandardAction();
+    if ( decision.action == 'wait' ) return;
+    console.log( `[Standard] ${decision.action}${decision.utility != null ? ` (utility ${decision.utility.toFixed(2)})` : ''}` );
+
+    const movement = await goToTarget( decision.target, {
+        shouldInterrupt: () => queue.length > 0 || busy,
+        avoidAgentsOnly: true,
+    } );
+    if ( movement == 'interrupted' || queue.length > 0 || busy ) return;
+    if ( movement != 'arrived' ) {
+        console.log( `[Standard] could not reach ${decision.action} target (${decision.target.x},${decision.target.y}): ${movement}` );
+        return;
+    }
+
+    if ( decision.action == 'pickup' ) {
+        const picked = await socket.emitPickup();
+        if ( ! picked?.length ) {
+            console.log( `[Standard] no parcel to pick up at (${decision.target.x},${decision.target.y})` );
+            return;
+        }
+        for ( const parcel of picked ) {
+            const known = parcels.get( parcel.id );
+            if ( known ) known.carriedBy = me.id;
+        }
+        console.log( `[Standard] picked up ${picked.length} parcel(s)` );
+    } else if ( decision.action == 'deliver' && readyToDeliver() ) {
+        await deliverStandardParcels();
+    }
+}
+
+async function standardLoop () {
+    while ( true ) {
+        if ( busy || standardActionInProgress || queue.length > 0 || ! me.id || tileTypes.size == 0 ) {
+            await sleep( 100 );
+            continue;
+        }
+
+        standardActionInProgress = true;
+        try {
+            await performStandardAction();
+        } catch ( error ) {
+            console.error( `[Standard] ${error.stack ?? error}` );
+        } finally {
+            standardActionInProgress = false;
+            if ( queue.length > 0 ) processQueue();
+        }
+        await sleep( 250 );
+    }
 }
 
 socket.onMsg( ( id, name, msg ) => {
     const text = typeof msg == "string" ? msg : JSON.stringify( msg );
     if ( id != MISSION_MASTER_ID ) {
-        console.log( `[Chat] ${name}: ${text}` );
+        //console.log( `[Chat] ${name}: ${text}` );
         return;
     }
-
+    
     if ( text.includes( "🏅" ) ) {
         console.log( `[Award] ${text}` );
         // red light penalties would fill the memory: the light is handled by world.move()
@@ -539,4 +755,10 @@ socket.onMsg( ( id, name, msg ) => {
     processQueue();
 } );
 
-socket.onConnect( () => console.log( "Connected, waiting for missions from mission-master..." ) );
+socket.onConnect( () => {
+    console.log( "Connected, waiting for missions from mission-master..." );
+    if ( ! standardLoopStarted ) {
+        standardLoopStarted = true;
+        standardLoop();
+    }
+} );

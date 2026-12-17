@@ -49,3 +49,9 @@ Plans are tried in this order; if one fails, the next applicable one is used.
 - Distances for utilities and delivery choice are Manhattan distances, not path lengths.
 - Parcels out of view are forgotten (no memory).
 - An unreachable parcel or delivery tile can be retried repeatedly.
+
+## Development branch: LLM agent
+
+The development branch also includes `agent/llm_agent.js`. Start both agents in separate terminals with `npm start` (BDI) and `npm run llm` (LLM).
+
+The LLM agent handles special missions with the planner/executor loop. When no special mission is active, it uses a local deterministic policy to collect and deliver parcels; routine movement does not require repeated LLM calls. The `best_standard_action` tool exposes the same shared points-per-second utility used by the BDI agent. A newly received special mission pauses this standard behavior and is processed before parcel collection resumes.

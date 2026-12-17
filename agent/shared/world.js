@@ -7,7 +7,7 @@
 
 export const WAIT_MS = 200;
 
-// longest wait for the green light: if the green message is lost, the agent does not stay still forever
+// maximum wait for green; callers may interrupt the wait when higher-priority work arrives
 const MAX_LIGHT_WAIT_MS = 15000;
 
 /**
@@ -78,23 +78,36 @@ export function createWorld ( socket ) {
         },
 
         // waits until the light is green again (at most MAX_LIGHT_WAIT_MS)
-        async waitForGreen () {
+        async waitForGreen ( shouldInterrupt = () => false ) {
             const start = Date.now();
-            while ( world.light != 'green' && Date.now() - start < MAX_LIGHT_WAIT_MS )
+            while ( world.light != 'green' && Date.now() - start < MAX_LIGHT_WAIT_MS && ! shouldInterrupt() )
                 await sleep( 50 );
+            return world.light == 'green' && ! shouldInterrupt();
         },
 
         // makes one step and updates my position, returns false if the step failed
-        async move ( direction ) {
-            if ( world.light != 'green' ) await world.waitForGreen();
+        async move ( direction, shouldInterrupt = () => false ) {
+            if ( world.light != 'green' ) {
+                const canMove = await world.waitForGreen( shouldInterrupt );
+                if ( ! canMove ) {
+                    if ( shouldInterrupt() ) return false;
+                    console.warn( `[Move] ${direction} skipped: light is still ${world.light}` );
+                    return false;
+                }
+            }
+            const from = world.myTile();
             try {
                 const result = await socket.emitMove( direction );
-                if ( ! result ) return false;
+                if ( ! result ) {
+                    console.warn( `[Move] ${direction} from (${from.x},${from.y}) was rejected by the server` );
+                    return false;
+                }
                 world.me.x = result.x;
                 world.me.y = result.y;
                 return true;
             } catch ( error ) {
-                // no answer from the server: the move may still be in progress
+                const detail = error instanceof Error ? error.message : String( error );
+                console.warn( `[Move] ${direction} from (${from.x},${from.y}) failed: ${detail}` );
                 await sleep( WAIT_MS );
                 return false;
             }
