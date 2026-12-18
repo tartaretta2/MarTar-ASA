@@ -47,6 +47,8 @@ const MAX_REPLANS = 2;
 const MEET_MAX_MS = 60000;
 // a parcel seen by the BDI agent is remembered for this long
 const HEARD_PARCEL_MS = 5000;
+// a mission interrupted by newer missions is put back in the queue at most this many times
+const MAX_REQUEUES = 2;
 
 const client = new OpenAI( { baseURL: LLM_BASE_URL, apiKey: LLM_API_KEY } );
 const socket = DjsConnect( HOST, TOKEN );
@@ -67,11 +69,19 @@ let stepSeconds = 0.05;
 let decayPerSecond = 1;
 const DECAY_SECONDS = { 'frame': 0.05, '1s': 1, '2s': 2, '5s': 5, '10s': 10 };
 let stepsToDelivery = new Map();
+let observationDistance = 5;  // -1 = the agent sees the whole map
 
 socket.onConfig( ( config ) => {
     stepSeconds = ( config?.GAME?.player?.movement_duration ?? 50 ) / 1000;
     decayPerSecond = 1 / ( DECAY_SECONDS[ config?.GAME?.parcels?.decaying_event ] ?? Infinity );
+    observationDistance = config?.GAME?.player?.observation_distance ?? observationDistance;
 } );
+
+// true if the tile is surely in sight: a parcel there that I do not see is not there anymore
+function inSight ( { x, y } ) {
+    if ( observationDistance == -1 ) return true;
+    return Math.abs( Math.round( x ) - Math.round( me.x ) ) + Math.abs( Math.round( y ) - Math.round( me.y ) ) < observationDistance;
+}
 
 function refreshDeliverySteps () {
     stepsToDelivery = distancesTo( world.allowedDeliveryTiles() );
@@ -103,7 +113,7 @@ function mergeTeammateParcels ( list ) {
 function knownFreeParcels () {
     const now = Date.now();
     for ( const [ id, p ] of heardParcels )
-        if ( now - p.seenAt > HEARD_PARCEL_MS || parcels.has( id ) ) heardParcels.delete( id );
+        if ( now - p.seenAt > HEARD_PARCEL_MS || parcels.has( id ) || inSight( p ) ) heardParcels.delete( id );
     return [ ...parcels.values(), ...heardParcels.values() ].filter( p => ! p.carriedBy );
 }
 
@@ -257,6 +267,12 @@ async function goToTarget ( target, { shouldInterrupt = () => false, avoidAgents
 // the agent that sent the mission being executed (answers go back to it)
 let currentSender = MISSION_MASTER_ID;
 
+// go_to stops when a new mission arrives: the current mission goes back in the queue, after the new one
+const INTERRUPTED = "Interrupted: a new mission arrived";
+function newMissionWaiting () {
+    return currentEntry != null && currentEntry.requeues < MAX_REQUEUES && queue.some( e => e.preempts );
+}
+
 function toInt ( value ) {
     const n = Number( value );
     return Number.isInteger( n ) ? n : null;
@@ -329,7 +345,8 @@ const TOOLS = {
             if ( tileTypes.get( key( target.x, target.y ) ) == "0" ) return `Error: (${target.x},${target.y}) is a wall`;
             if ( forbidden.has( key( target.x, target.y ) ) ) return `Error: (${target.x},${target.y}) is a forbidden tile`;
 
-            const result = await goToTarget( target );
+            const result = await goToTarget( target, { shouldInterrupt: newMissionWaiting } );
+            if ( result == 'interrupted' ) return INTERRUPTED;
             if ( result == 'arrived' ) return `Arrived at (${target.x},${target.y})`;
             if ( result == 'unreachable' ) return `Error: (${target.x},${target.y}) is not reachable from (${myTile().x},${myTile().y})`;
             const end = myTile();
@@ -601,6 +618,7 @@ ${TOOL_CATALOGUE}
 
 Decision rules:
 - If the mission states points (e.g. "+10pts", "-10pts", "lose 50 points"), use that number as expected_bonus.
+  If it states no points, expected_bonus is null: never invent a number.
 - Negative points, penalties, "forbidden", "do not step on" => the mission must NOT be performed.
   If it names tiles to stay away from, the plan is only ONE avoid_tile call with all of them (worth_doing = true).
   If it names tiles where you must not deliver ("never deliver in (x,y)"), the plan is only ONE avoid_delivery call
@@ -625,6 +643,16 @@ Answer ONLY with ONE JSON object, no other text:
 {"worth_doing": true, "expected_bonus": 10, "reason": "...", "plan": ["step 1", "step 2"]}
 `.trim();
 
+// points written in the mission ("+10pts", "lose 50 points", "Bonus is 500pts"), or null if there are none
+function statedPoints ( mission ) {
+    const match = String( mission ).match( /([+-]?)\s*(\d+(?:\.\d+)?)\s*(?:pts?|points?)\b/i );
+    if ( ! match ) return null;
+    const value = Number( match[ 2 ] );
+    const before = mission.slice( 0, match.index );
+    const negative = match[ 1 ] == '-' || /\b(lose|loses|losing|penalty|penalt|minus|cost|costs)\b/i.test( before );
+    return negative ? -value : value;
+}
+
 // plan works as a planner and a replanner. first time planner, second time (failure not null) replanner
 async function plan ( mission, failure = null ) {
     const user = [
@@ -640,7 +668,11 @@ async function plan ( mission, failure = null ) {
     for ( let attempt = 0; attempt < 2; attempt++ ) {
         const output = await callModel( messages );
         const decision = parseJson( output );
-        if ( decision && Array.isArray( decision.plan ) ) return decision;
+        if ( decision && Array.isArray( decision.plan ) ) {
+            // the bonus is taken from the text of the mission, not from the model
+            decision.expected_bonus = statedPoints( mission );
+            return decision;
+        }
         console.log( `[Planner] invalid output:\n${output}` );
         messages.push( { role: "assistant", content: output } );
         messages.push( { role: "user", content: "Answer again with ONE JSON object only, with the keys worth_doing, expected_bonus, reason, plan." } );
@@ -717,6 +749,7 @@ async function execute ( mission, decision ) {
             ? await tool.run( parsed.input ).catch( error => `Error: ${error.message}` )
             : `Error: unknown tool '${parsed.action}'. Tools: ${Object.keys( TOOLS ).join( ", " )}`;
         console.log( `[Observation] ${observation}` );
+        if ( observation == INTERRUPTED ) return { ok: false, interrupted: true, summary: INTERRUPTED };
         messages.push( { role: "user", content: `Observation: ${observation}` } );
     }
     return { ok: false, summary: `FAILED: no result after ${MAX_EXECUTOR_STEPS} steps` };
@@ -739,6 +772,7 @@ async function handleMission ( mission ) {
 
         const result = await execute( mission, decision );
         console.log( `[Result] ${result.summary}` );
+        if ( result.interrupted ) return 'interrupted';
         if ( result.ok || replans >= MAX_REPLANS ) {
             missionHistory.push( { text: mission, decision: "done", outcome: result.summary } );
             return;
@@ -754,21 +788,86 @@ let busy = false;
 let standardActionInProgress = false;
 let standardLoopStarted = false;
 
+// mission being planned or executed
+let currentEntry = null;
+
 async function processQueue () {
     if ( busy || standardActionInProgress ) return;
     busy = true;
     try {
         while ( queue.length > 0 ) {
-            const { text, sender } = queue.shift();
-            currentSender = sender;
+            const entry = queue.shift();
+            // a question has already been answered while it waited in the queue
+            if ( await entry.answered ) continue;
+            entry.preempts = false;
+            currentEntry = entry;
+            currentSender = entry.sender;
             try {
-                await handleMission( text );
+                const outcome = await handleMission( entry.text );
+                if ( outcome == 'interrupted' ) {
+                    entry.requeues++;
+                    console.log( `[Queue] "${entry.text}" interrupted, it goes back in the queue` );
+                    queue.push( entry );
+                }
             } catch ( error ) {
                 console.log( `[Error] ${error.stack ?? error}` );
+            } finally {
+                currentEntry = null;
             }
         }
     } finally {
         busy = false;
+    }
+}
+
+// Questions: answered as soon as they arrive, also while another mission is running (they do not move the agent)
+
+const QUESTION_PROMPT = `
+${GAME_RULES}
+
+You read ONE mission. Decide if it ONLY asks to answer a question or to compute a value and send the answer in the chat
+(no moving, no parcels).
+If yes, answer with: {"question": true, "expression": "...", "answer": "...", "shout": false}
+- "expression": the arithmetic expression to compute, only if the answer is a calculation (e.g. "(5*(5+3)/2)+2"), otherwise "".
+  The code computes it: do not compute it yourself.
+- "answer": the bare answer, lowercase, no sentence (e.g. "rome"); "" if there is an expression.
+- "shout": true if the mission says to shout or to tell everybody, otherwise false.
+If the mission asks anything else (going somewhere, delivering, avoiding tiles, rules for the game), answer {"question": false}.
+Answer ONLY with ONE JSON object, no other text.
+`.trim();
+
+// announcement of the red light green light mission (e.g. "Green: move freely! Yellow: ... Red: moving is penalized!")
+const LIGHT_ANNOUNCEMENT = /\bgreen\b[\s\S]*\bred\b|\bred\b[\s\S]*\bgreen\b/i;
+
+// only the missions that may be questions are checked, the others go to the planner without waiting
+const MAYBE_QUESTION = /\?|\b(answer|calculate|compute|how much|how many|what|which|who|shout|tell|reply|capital)\b/i;
+
+// returns true if the mission was a question and has been answered
+async function answerIfQuestion ( entry ) {
+    if ( ! MAYBE_QUESTION.test( entry.text ) ) return false;
+    try {
+        const output = await callModel( [
+            { role: "system", content: QUESTION_PROMPT },
+            { role: "user", content: `GAME STATE: ${await TOOLS.get_state.run( {} )}\n\nMISSION: ${entry.text}` },
+        ] );
+        const decision = parseJson( output );
+        if ( ! decision?.question ) return false;
+
+        let answer = String( decision.answer ?? "" ).trim().toLowerCase();
+        if ( decision.expression ) {
+            const value = await TOOLS.calculate.run( { expression: decision.expression } );
+            if ( ! value.startsWith( "Error" ) ) answer = value;
+        }
+        if ( ! answer ) return false;
+
+        if ( decision.shout ) await socket.emitShout( answer );
+        else await socket.emitSay( entry.sender, answer );
+        console.log( `[Question] "${entry.text}" -> ${decision.shout ? "shouted" : "replied"} "${answer}"` );
+        missionHistory.push( { text: entry.text, decision: "answered", outcome: answer } );
+        return true;
+    } catch ( error ) {
+        console.log( `[Question] ${error.message ?? error}` );
+        return false;
     }
 }
 
@@ -805,10 +904,20 @@ async function performStandardAction () {
     console.log( `[Standard] ${decision.action}${decision.utility != null ? ` (utility ${decision.utility.toFixed(2)})` : ''}` );
     if ( decision.action == 'pickup' ) await team.claim( decision.parcelId, decision.steps );
 
+    let parcelLost = false;
     const movement = await goToTarget( decision.target, {
-        shouldInterrupt: () => queue.length > 0 || busy,
+        shouldInterrupt: () => {
+            if ( queue.length > 0 || busy ) return true;
+            if ( decision.action == 'pickup' && ! stillWorthPicking( decision ) ) return parcelLost = true;
+            return false;
+        },
         avoidAgentsOnly: true,
     } );
+    if ( parcelLost ) {
+        heardParcels.delete( decision.parcelId );
+        console.log( `[Standard] parcel at (${decision.target.x},${decision.target.y}) taken or left to the BDI agent, choosing again` );
+        return;
+    }
     if ( movement == 'interrupted' || queue.length > 0 || busy ) return;
     if ( movement != 'arrived' ) {
         console.log( `[Standard] could not reach ${decision.action} target (${decision.target.x},${decision.target.y}): ${movement}` );
@@ -832,6 +941,19 @@ async function performStandardAction () {
     } else if ( decision.action == 'handoff' && team.handoffBonus > 0 ) {
         await handOverParcels();
     }
+}
+
+// false if the parcel I am going to is gone, taken by someone, or the BDI agent is going there and is closer
+function stillWorthPicking ( { parcelId, target } ) {
+    const seen = parcels.get( parcelId );
+    if ( seen?.carriedBy ) return false;
+    if ( ! seen && inSight( target ) ) return false;
+    const claim = team.teammateClaim;
+    if ( claim?.id == parcelId ) {
+        const steps = distancesFrom( me ).get( key( target.x, target.y ) ) ?? Infinity;
+        if ( team.leaveToTeammate( parcelId, steps ) ) return false;
+    }
+    return true;
 }
 
 // puts down the carried parcels for the BDI agent, tells it where they are, then frees the tile
@@ -896,7 +1018,15 @@ socket.onMsg( ( id, name, msg ) => {
 
     const mission = text.replace( /^.*?\[Mission\]\s*/, "" ).trim();
     if ( ! mission ) return;
-    queue.push( { text: mission, sender: id } );
+    // a mission that may be a question interrupts go_to only once it is known that it is not one;
+    // the traffic light announcement never does (the light is handled by world.move())
+    const isLight = LIGHT_ANNOUNCEMENT.test( mission );
+    const entry = { text: mission, sender: id, requeues: 0, preempts: ! isLight && ! MAYBE_QUESTION.test( mission ) };
+    entry.answered = answerIfQuestion( entry ).then( answered => {
+        if ( ! answered && ! isLight ) entry.preempts = true;
+        return answered;
+    } );
+    queue.push( entry );
     processQueue();
 } );
 
