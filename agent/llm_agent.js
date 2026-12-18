@@ -8,6 +8,7 @@ import {
     nearestDelivery as nearestAvailableDelivery,
     parcelActionUtility,
 } from "./shared/strategy.js";
+import { createTeam, meetingTiles, handoffTile } from "./shared/team.js";
 
 /**
  * LLM agent
@@ -42,6 +43,10 @@ if ( ! HOST || ! TOKEN ) {
 const MISSION_MASTER_ID = "mission-master";
 const MAX_EXECUTOR_STEPS = 15;
 const MAX_REPLANS = 2;
+// longest time to wait for the BDI agent at a meeting point
+const MEET_MAX_MS = 60000;
+// a parcel seen by the BDI agent is remembered for this long
+const HEARD_PARCEL_MS = 5000;
 
 const client = new OpenAI( { baseURL: LLM_BASE_URL, apiKey: LLM_API_KEY } );
 const socket = DjsConnect( HOST, TOKEN );
@@ -54,6 +59,9 @@ const world = createWorld( socket );
 const { me, tileTypes, deliveryTiles, spawnTiles, forbidden } = world;
 const { bfs, distancesFrom, distancesTo } = createPathfinding( world );
 const myTile = world.myTile;
+
+// coordination with the BDI agent: on a tie for a parcel, the LLM agent leaves it to the BDI agent
+const team = createTeam( socket, world, BDI_ID, { yieldOnTie: true } );
 
 let stepSeconds = 0.05;
 let decayPerSecond = 1;
@@ -78,7 +86,29 @@ socket.onSensing( ( sensing ) => {
     parcels.clear();
     const now = Date.now();
     for ( const p of sensing.parcels ?? [] ) parcels.set( p.id, { ...p, seenAt: now } );
+    team.shareParcels( sensing.parcels ?? [] );
 } );
+
+/** @type { Map< string, {id:string, x:number, y:number, reward:number, seenAt:number} > } parcels seen by the BDI agent */
+const heardParcels = new Map();
+
+function mergeTeammateParcels ( list ) {
+    const now = Date.now();
+    for ( const p of list )
+        if ( p?.id && Number.isInteger( p.x ) && Number.isInteger( p.y ) )
+            heardParcels.set( p.id, { id: p.id, x: p.x, y: p.y, reward: Number( p.reward ) || 0, seenAt: now } );
+}
+
+// parcels on the ground that I see, plus those seen by the BDI agent a short time ago
+function knownFreeParcels () {
+    const now = Date.now();
+    for ( const [ id, p ] of heardParcels )
+        if ( now - p.seenAt > HEARD_PARCEL_MS || parcels.has( id ) ) heardParcels.delete( id );
+    return [ ...parcels.values(), ...heardParcels.values() ].filter( p => ! p.carriedBy );
+}
+
+// parcels I put down for the BDI agent: I must not pick them up again
+const handedOver = new Set();
 
 function carried () {
     return [ ...parcels.values() ].filter( p => p.carriedBy == me.id );
@@ -95,7 +125,16 @@ function batchSize () {
 }
 
 function readyToDeliver ( count = carried().length ) {
+    // when parcels are handed over, the BDI agent follows the batch rule
+    if ( team.handoffBonus > 0 ) return count > 0;
     return count > 0 && count >= ( batchSize() ?? 1 );
+}
+
+// with the handoff mission, every parcel I carry is worth the bonus too (the BDI agent delivers it)
+function carriedForUtility () {
+    const carrying = carried();
+    if ( team.handoffBonus == 0 ) return carrying;
+    return carrying.map( p => ( { ...p, reward: p.reward + team.handoffBonus } ) );
 }
 
 function deliveryDistance ( position ) {
@@ -117,11 +156,25 @@ function explorationTarget () {
 }
 
 function bestStandardAction () {
-    const carrying = carried();
+    const carrying = carriedForUtility();
     const steps = distancesFrom( me );
     const options = [];
 
-    if ( readyToDeliver( carrying.length ) ) {
+    if ( readyToDeliver( carrying.length ) && team.handoffBonus > 0 && BDI_ID ) {
+        // handoff mission: put the parcels down next to a delivery tile, the BDI agent delivers them
+        const target = handoffTile( world, steps, stepsToDelivery );
+        if ( target ) {
+            const utility = parcelActionUtility( {
+                action: 'go_deliver',
+                carrying,
+                deliveryDistance: target.steps,
+                stepSeconds,
+                decayPerSecond,
+            } );
+            if ( Number.isFinite( utility ) && utility > 0 )
+                options.push( { action: 'handoff', target: { x: target.x, y: target.y }, utility } );
+        }
+    } else if ( readyToDeliver( carrying.length ) ) {
         const target = nearestAvailableDelivery( world, me, distancesFrom );
         if ( target ) {
             const utility = parcelActionUtility( {
@@ -137,12 +190,15 @@ function bestStandardAction () {
     }
 
     if ( carrying.length < world.capacity ) {
-        for ( const parcel of parcels.values() ) {
+        for ( const parcel of knownFreeParcels() ) {
             if ( parcel.carriedBy || ! Number.isInteger( parcel.x ) || ! Number.isInteger( parcel.y ) )
                 continue;
             if ( world.occupied.has( key( parcel.x, parcel.y ) ) ) continue;
+            if ( handedOver.has( parcel.id ) ) continue;
 
             const parcelSteps = steps.get( key( parcel.x, parcel.y ) ) ?? Infinity;
+            // the BDI agent is going there and is closer (or as close)
+            if ( team.leaveToTeammate( parcel.id, parcelSteps ) ) continue;
             const utility = parcelActionUtility( {
                 action: 'go_pick_up',
                 carrying,
@@ -153,7 +209,7 @@ function bestStandardAction () {
                 decayPerSecond,
             } );
             if ( Number.isFinite( utility ) && utility > 0 )
-                options.push( { action: 'pickup', target: { x: parcel.x, y: parcel.y }, parcelId: parcel.id, utility } );
+                options.push( { action: 'pickup', target: { x: parcel.x, y: parcel.y }, parcelId: parcel.id, steps: parcelSteps, utility } );
         }
     }
 
@@ -383,6 +439,63 @@ const TOOLS = {
         },
     },
 
+    // handoff_mode: for missions like "a parcel picked up by one agent and delivered by another gives a bonus"
+    handoff_mode: {
+        description: 'handoff_mode {"bonus": 500}: from now on you put your parcels down next to a delivery tile and the BDI agent delivers them, to get the bonus for parcels picked up by one agent and delivered by the other; bonus = 0 stops it',
+        run: async ( { bonus } ) => {
+            const value = Number( bonus );
+            if ( ! Number.isFinite( value ) || value < 0 ) return "Error: bonus must be a number, 0 or more";
+            if ( ! BDI_ID ) return "Error: the BDI agent is not known (BDI_TOKEN missing)";
+            team.handoffBonus = value;
+            await team.say( { type: 'handoff_mode', bonus: value } );
+            return value > 0
+                ? `Handoff mode on (bonus ${value}): your parcels are left next to a delivery tile for the BDI agent`
+                : "Handoff mode off";
+        },
+    },
+
+    // meet: for missions like "both agents within distance 3 of (x,y), waiting for each other"
+    meet: {
+        description: 'meet {"x": 5, "y": 5, "radius": 3, "wait_seconds": 5}: you and the BDI agent both go within radius (Manhattan distance) of (x, y) and wait there together for wait_seconds',
+        run: async ( { x, y, radius = 3, wait_seconds = 5 } ) => {
+            const m = { x: toInt( x ), y: toInt( y ), radius: toInt( radius ) };
+            if ( m.x === null || m.y === null || m.radius === null || m.radius < 0 )
+                return "Error: x, y and radius must be integers (use calculate first)";
+            if ( ! BDI_ID ) return "Error: the BDI agent is not known (BDI_TOKEN missing)";
+            if ( meetingTiles( world, distancesFrom( me ), m ).length == 0 )
+                return `Error: no reachable tile within ${m.radius} of (${m.x},${m.y})`;
+
+            team.teammateAtMeeting = null;
+            await team.say( { type: 'meet', ...m } );
+            const deadline = Date.now() + MEET_MAX_MS;
+            const inside = () => {
+                const t = myTile();
+                return Math.abs( t.x - m.x ) + Math.abs( t.y - m.y ) <= m.radius && ! forbidden.has( key( t.x, t.y ) );
+            };
+            const end = async ( text ) => {
+                await team.say( { type: 'meet_done' } );
+                return text;
+            };
+
+            while ( ! inside() && Date.now() < deadline ) {
+                const tile = meetingTiles( world, distancesFrom( me ), m ).find( t => ! world.occupied.has( key( t.x, t.y ) ) );
+                if ( ! tile ) { await sleep( WAIT_MS ); continue; }
+                const result = await goToTarget( tile );
+                if ( result != 'arrived' ) await sleep( WAIT_MS );
+            }
+            if ( ! inside() ) return end( `Error: could not reach a tile within ${m.radius} of (${m.x},${m.y})` );
+
+            while ( ! team.teammateAtMeeting && Date.now() < deadline ) await sleep( 100 );
+            if ( ! team.teammateAtMeeting ) return end( "Error: the BDI agent did not reach the meeting point in time" );
+
+            const seconds = Math.min( 30, Math.max( 0, Number( wait_seconds ) || 0 ) );
+            await sleep( seconds * 1000 );
+            const here = myTile();
+            const other = team.teammateAtMeeting;
+            return end( `Both agents waited ${seconds}s within ${m.radius} of (${m.x},${m.y}): you at (${here.x},${here.y}), the BDI agent at (${other.x},${other.y})` );
+        },
+    },
+
     // reply: reply privately to the sender
     reply: {
         description: 'reply {"text": "rome"}: sends a private message to whoever sent the mission',
@@ -433,6 +546,7 @@ You control an agent in Deliveroo.js, a grid game where agents pick up parcels a
 Coordinates: x grows to the right, y grows upwards. (0,0) is the bottom-left corner.
 "top" means the highest y, "bottom" y = 0, "left" x = 0, "right" the highest x.
 Special missions arrive in natural language from the mission master. Some give points, some take points away.
+You have a teammate, the BDI agent, that collects and delivers parcels by itself; some tools coordinate with it.
 `.trim();
 
 // LLM calls
@@ -495,6 +609,10 @@ Decision rules:
   (worth_doing = true; write the number as a digit, e.g. "one" => 1). If the mission makes deliveries worth LESS
   (e.g. points multiplied by 0.3) it is not worth doing.
 - A question to answer is always worth doing (it costs nothing).
+- A bonus for parcels picked up by one agent and delivered by another => the plan is only ONE handoff_mode call
+  with that bonus (worth_doing = true); your teammate is the BDI agent, parcels are then handed over automatically.
+- Both agents (you and your teammate) near / within distance D of a tile, waiting for each other => the plan is only
+  ONE meet call with x, y and radius = D (worth_doing = true, unless the bonus is negative).
 - Traffic light missions (green / yellow / red light) are handled automatically: the agent already stops on yellow and red.
   For them the plan is empty and worth_doing = false (reason: "handled automatically").
 - Positive bonus or no points stated => worth doing, unless the target is unreachable.
@@ -685,6 +803,7 @@ async function performStandardAction () {
     const decision = bestStandardAction();
     if ( decision.action == 'wait' ) return;
     console.log( `[Standard] ${decision.action}${decision.utility != null ? ` (utility ${decision.utility.toFixed(2)})` : ''}` );
+    if ( decision.action == 'pickup' ) await team.claim( decision.parcelId, decision.steps );
 
     const movement = await goToTarget( decision.target, {
         shouldInterrupt: () => queue.length > 0 || busy,
@@ -697,6 +816,7 @@ async function performStandardAction () {
     }
 
     if ( decision.action == 'pickup' ) {
+        heardParcels.delete( decision.parcelId );
         const picked = await socket.emitPickup();
         if ( ! picked?.length ) {
             console.log( `[Standard] no parcel to pick up at (${decision.target.x},${decision.target.y})` );
@@ -709,7 +829,28 @@ async function performStandardAction () {
         console.log( `[Standard] picked up ${picked.length} parcel(s)` );
     } else if ( decision.action == 'deliver' && readyToDeliver() ) {
         await deliverStandardParcels();
+    } else if ( decision.action == 'handoff' && team.handoffBonus > 0 ) {
+        await handOverParcels();
     }
+}
+
+// puts down the carried parcels for the BDI agent, tells it where they are, then frees the tile
+async function handOverParcels () {
+    const dropped = await socket.emitPutdown();
+    if ( ! dropped?.length ) return;
+    const here = myTile();
+    const list = dropped.map( p => ( { id: p.id, x: here.x, y: here.y, reward: p.reward } ) );
+    for ( const p of list ) handedOver.add( p.id );
+    await team.say( { type: 'handoff', list } );
+    console.log( `[Standard] handed over ${list.length} parcel(s) at (${here.x},${here.y})` );
+
+    // the BDI agent does not go to a tile with another agent on it
+    const steps = distancesFrom( me );
+    const aside = world.walkableTiles.find( t => steps.get( key( t.x, t.y ) ) == 1
+        && ! world.occupied.has( key( t.x, t.y ) )
+        && ! world.deliveryTiles.some( d => d.x == t.x && d.y == t.y ) )
+        ?? world.walkableTiles.find( t => steps.get( key( t.x, t.y ) ) == 1 && ! world.occupied.has( key( t.x, t.y ) ) );
+    if ( aside ) await goToTarget( aside, { shouldInterrupt: () => queue.length > 0 || busy, avoidAgentsOnly: true } );
 }
 
 async function standardLoop () {
@@ -733,6 +874,10 @@ async function standardLoop () {
 }
 
 socket.onMsg( ( id, name, msg ) => {
+    if ( BDI_ID && id == BDI_ID ) {
+        team.handle( msg, { onParcels: mergeTeammateParcels } );
+        return;
+    }
     const text = typeof msg == "string" ? msg : JSON.stringify( msg );
     if ( id != MISSION_MASTER_ID ) {
         //console.log( `[Chat] ${name}: ${text}` );

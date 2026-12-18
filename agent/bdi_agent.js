@@ -3,6 +3,7 @@ import { DjsConnect, DjsClientSocket } from "@unitn-asa/deliveroo-js-sdk/client"
 import { createWorld, idFromToken, key, WAIT_MS } from './shared/world.js';
 import { createPathfinding, moves } from './shared/pathfinding.js';
 import { nearestDelivery as nearestAvailableDelivery, parcelActionUtility } from './shared/strategy.js';
+import { createTeam, meetingTiles } from './shared/team.js';
 
 const HOST = process.env.HOST;
 const BDI_TOKEN = process.env.BDI_TOKEN;
@@ -30,6 +31,9 @@ const move = world.move;
 
 const { canEnter, bfs, distancesFrom, distancesTo } = createPathfinding( world );
 
+// coordination with the LLM agent: on a tie for a parcel, the BDI agent keeps it
+const team = createTeam( socket, world, LLM_ID );
+
 let stepSeconds = 0.05;      // duration of a move
 let decayPerSecond = 1;      // points a parcel loses every second
 const DECAY_SECONDS = { 'frame': 0.05, '1s': 1, '2s': 2, '5s': 5, '10s': 10 };
@@ -50,6 +54,9 @@ const BATCH_PAUSE_MS = 200;
 
 // waiting for another agent to clear the way
 const MAX_WAITS = 10;
+
+// a meeting the LLM agent does not close is abandoned after this time
+const MEET_MAX_MS = 90000;
 
 /**
  * @type { Map< string, {id: string, carriedBy?: string, x:number, y:number, reward:number} > }
@@ -74,12 +81,16 @@ socket.onSensing( async ( sensing ) => {
 
     // a parcel no longer perceived is forgotten only if it should be in sight, if it was carried
     // (it moves), or if it has not been seen for a while; otherwise it is out of sight but still there
+    // parcels handed over by the LLM agent are remembered until they are seen gone
     const perceived_ids = new Set( sensing.parcels.map( p => p.id ) );
     for ( const [ id, p ] of parcels ) {
         if ( perceived_ids.has( id ) ) continue;
-        if ( p.carriedBy || inSight( p ) || now - p.seenAt > PARCEL_MEMORY_MS || estimatedReward( p ) <= 0 )
+        const forgotten = now - p.seenAt > PARCEL_MEMORY_MS && ! team.handoffParcels.has( id );
+        if ( p.carriedBy || inSight( p ) || forgotten || estimatedReward( p ) <= 0 )
             parcels.delete( id );
     }
+
+    team.shareParcels( sensing.parcels );
 
     for ( const id of carrying.keys() ) {
         if ( ! perceived_ids.has( id ) )
@@ -109,8 +120,23 @@ socket.onMap( () => {
     stepsToDelivery = distancesTo( world.allowedDeliveryTiles() );
 } )
 
+// parcels seen by the LLM agent: added to my beliefs, unless I have seen them more recently
+function mergeTeammateParcels ( list ) {
+    const now = Date.now();
+    for ( const p of list ) {
+        if ( ! p?.id || ! Number.isInteger( p.x ) || ! Number.isInteger( p.y ) ) continue;
+        const known = parcels.get( p.id );
+        if ( known && ( known.carriedBy || now - known.seenAt < 500 ) ) continue;
+        parcels.set( p.id, { id: p.id, x: p.x, y: p.y, reward: Number( p.reward ) || 0, seenAt: now } );
+    }
+}
+
 socket.onMsg( (id, name, msg) =>{
     if ( id != LLM_ID) return;
+    if ( team.handle( msg, { onParcels: mergeTeammateParcels } ) ) {
+        if ( team.meeting && team.meeting.at == null ) team.meeting.at = Date.now();
+        return;
+    }
     if ( msg?.type == 'avoid'){
         forbidden.add( key(msg.x, msg.y) );
         stepsToDelivery = distancesTo( world.allowedDeliveryTiles() );
@@ -190,22 +216,30 @@ function optionsGeneration () {
      * Options generation
      * @type { Array< [string, ...any] > }
      */
+    // a meeting asked by the LLM agent comes before everything else
+    if ( team.meeting ) {
+        myAgent.push( [ 'go_meet' ] );
+        return;
+    }
+
     const options = []
+    const steps = distancesFrom( me );
 
     if ( readyToDeliver() )
         options.push( [ 'go_deliver' ] );
 
     if ( carrying.size < world.capacity )
         for (const parcel of parcels.values())
-            // a parcel on the ground is always on a whole tile; skip it while another agent stands on it
+            // a parcel on the ground is always on a whole tile; skip it while another agent stands on it,
+            // and leave it to the LLM agent if it is going there and is closer
             if ( ! parcel.carriedBy && Number.isInteger( parcel.x ) && Number.isInteger( parcel.y )
-                && ! occupied.has( key( parcel.x, parcel.y ) ) )
+                && ! occupied.has( key( parcel.x, parcel.y ) )
+                && ! team.leaveToTeammate( parcel.id, stepsIn( steps, parcel ) ) )
                 options.push( [ 'go_pick_up', parcel.x, parcel.y, parcel.id ] );
 
     /**
      * Options filtering: the best one is the one with the highest utility
      */
-    const steps = distancesFrom( me );
     let best_option;
     let best = 0;
     for (const option of options) {
@@ -217,6 +251,11 @@ function optionsGeneration () {
     }
 
     myAgent.push( best_option ?? ['explore'] );
+
+    // tell the LLM agent which parcel I am going for
+    const current = myAgent.intention_queue[0]?.predicate;
+    if ( current?.[0] == 'go_pick_up' && parcels.has( current[3] ) )
+        team.claim( current[3], stepsIn( steps, parcels.get( current[3] ) ) );
 }
 
 /**
@@ -364,8 +403,18 @@ function carriedValue ( seconds ) {
 }*/
 
 // utility = points per second, so that delivering and collecting more can be compared
+// parcel reward plus the bonus for delivering a parcel picked up by the LLM agent
+function rewardWithBonus ( parcel, reward = parcel.reward ) {
+    return reward + ( team.handoffParcels.has( parcel.id ) ? team.handoffBonus : 0 );
+}
+
+function carryingWithBonus () {
+    return [ ...carrying.values() ].map( p => ( { ...p, reward: rewardWithBonus( p ) } ) );
+}
+
 function utility ( predicate, steps = distancesFrom( me ) ) {
     if ( predicate[0] === 'explore' ) return 0;
+    if ( predicate[0] === 'go_meet' ) return team.meeting ? Infinity : -Infinity;
 
     if ( predicate[0] === 'go_deliver' ) {
         if ( ! readyToDeliver() ) return -Infinity;
@@ -374,7 +423,7 @@ function utility ( predicate, steps = distancesFrom( me ) ) {
         return carriedValue( seconds ) / seconds;*/
         return parcelActionUtility( {
             action: predicate[0],
-            carrying: carrying.values(),
+            carrying: carryingWithBonus(),
             deliveryDistance: deliveryDistance( me ),
             stepSeconds,
             decayPerSecond,
@@ -386,10 +435,10 @@ function utility ( predicate, steps = distancesFrom( me ) ) {
         if ( ! parcel || parcel.carriedBy ) return -Infinity;
         return parcelActionUtility( {
             action: predicate[0],
-            carrying: carrying.values(),
+            carrying: carryingWithBonus(),
             deliveryDistance: deliveryDistance( parcel ),
             stepsToParcel: stepsIn( steps, parcel ),
-            parcelReward: estimatedReward( parcel ),
+            parcelReward: rewardWithBonus( parcel, estimatedReward( parcel ) ),
             stepSeconds,
             decayPerSecond,
         } );
@@ -812,7 +861,55 @@ class WaitAndGo extends PlanBase {
     }
 }
 
+/**
+ * Meeting asked by the LLM agent: reach a tile within the radius and wait there until the LLM agent ends the meeting
+ * @implements { Plan }
+ * @extends { PlanBase }
+ */
+class GoMeet extends PlanBase {
+
+    static isApplicableTo ( go_meet ) {
+        return go_meet == 'go_meet';
+    }
+
+    async execute ( go_meet ) {
+        let announced = false;
+        while ( team.meeting ) {
+            if ( this.stopped ) throw ['stopped'];
+            const m = team.meeting;
+            if ( Date.now() - ( m.at ?? Date.now() ) > MEET_MAX_MS ) {
+                console.log( '[Meet] no end of the meeting from the LLM agent, giving up' );
+                team.meeting = null;
+                break;
+            }
+
+            const here = { x: Math.round( me.x ), y: Math.round( me.y ) };
+            if ( Math.abs( here.x - m.x ) + Math.abs( here.y - m.y ) <= m.radius && ! forbidden.has( key( here.x, here.y ) ) ) {
+                if ( ! announced ) {
+                    announced = true;
+                    console.log( `[Meet] waiting at (${here.x},${here.y})` );
+                    await team.say( { type: 'at_meet', x: here.x, y: here.y } );
+                }
+                await new Promise( res => setTimeout( res, 100 ) );
+                continue;
+            }
+
+            announced = false;
+            const tile = meetingTiles( world, distancesFrom( me ), m ).find( t => ! occupied.has( key( t.x, t.y ) ) );
+            if ( ! tile ) throw ['no reachable meeting tile'];
+            try {
+                await this.subIntention( [ 'go_to', tile.x, tile.y ] );
+            } catch ( error ) {
+                if ( this.stopped ) throw ['stopped'];
+                await new Promise( res => setTimeout( res, WAIT_MS ) );
+            }
+        }
+        return true;
+    }
+}
+
 // plan classes are added to plan library 
+planLibrary.push( GoMeet )
 planLibrary.push( GoPickUp )
 planLibrary.push( Explore )
 planLibrary.push( GoToBFS )
